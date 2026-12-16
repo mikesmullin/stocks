@@ -1,0 +1,16 @@
+{
+  "name": "stock",
+  "port": 3030,
+  "host": "127.0.0.1",
+  "app": {
+    "package": "stock-app",
+    "lib": "stock_app",
+    "profile": "wasm",
+    "watch": ["app", "vendor/rustex1/kit"]
+  },
+  "server": {
+    "package": "stock-server",
+    "watch": ["server", "vendor/rustex1/devserver"]
+  },
+  "static": ["web"]
+}

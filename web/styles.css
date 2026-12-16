@@ -1,0 +1,1076 @@
+/* stock watchlist — layered on kit.css tokens.
+   Layout: candlestick chart left, quote sidebar right.
+   Class vocabulary shared with app/src/pages.rs and app/src/components.rs. */
+
+/* ── full-screen flexbox shell ───────────────────────────────────────── */
+
+/* flat dark canvas: kit.css paints a radial gradient on html/body and a
+   linear gradient on .card — both flattened to solid slate here */
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  /* explicit here, not just in kit.css: no margin or padding anywhere on
+     the body, so nothing ever sits above the topbar */
+  margin: 0;
+  padding: 0;
+}
+
+.card {
+  background: var(--panel);
+}
+
+/* no rule between header and content: the shell reads as one surface */
+.topbar {
+  background: var(--bg);
+  border-bottom: none;
+}
+
+#app {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* every route's root: header on top, content fills the rest */
+.shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* storybook's long content scrolls inside its own area, not the page */
+.page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* narrow heading: slim fixed bar, no sticky needed inside the shell */
+.topbar {
+  position: static;
+  flex: none;
+  height: 42px;
+  box-sizing: border-box;
+  padding: 0 16px;
+}
+
+/* ── topbar tabs ───────────────────────────────────────────────────────
+   kit.css ships boxed pills (panel-2 fill + border) that read as buttons
+   and leave hover and selected looking alike. Restated as a three-step
+   ladder: muted until touched, a wash on hover, brighter text plus an
+   accent underline when active — the indicator language the chart and
+   watchlist already use. */
+.nav {
+  gap: 4px;
+  /* flush to the topbar's top edge: the bar centres its children, which
+     left a ~5px strip of background above the tabs */
+  align-self: flex-start;
+}
+
+.nav a {
+  position: relative;
+  padding: 5px 12px 3px;
+  border: none;
+  /* transparent 2px top border on every tab so the accent one on .on
+     costs no height and the selected text never shifts against its
+     neighbours */
+  border-top: 2px solid transparent;
+  /* square on all corners: the kit's .nav a rounds them at 8px */
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.nav a i {
+  font-size: 15px;
+  opacity: 0.8;
+}
+
+.nav a:hover {
+  background: rgba(220, 231, 242, 0.07);
+  color: var(--text);
+}
+
+.nav a.on {
+  /* light white wash + the accent top border: the active tab reads as
+     lifted without shouting */
+  background: rgba(255, 255, 255, 0.08);
+  border-top-color: var(--accent);
+  color: var(--text);
+}
+
+.nav a.on i {
+  opacity: 1;
+}
+
+.nav a:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 16px;
+  /* no top padding: the topbar's own inner space already breathes above
+     and below its content row — adding more here doubles the gap below
+     it and reads unbalanced */
+  padding: 0 16px 14px;
+  overflow: hidden;
+}
+
+/* chart card takes all remaining space */
+.chart-card {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── view switching: chart ⇄ newsroom ────────────────────────────────── */
+
+/* both panels live in the DOM at all times (their content is direct-DOM
+   written and must survive redraws); the inactive one is display:none */
+.hide {
+  display: none !important;
+}
+
+/* ── m-js draw-call badge (topbar, right) ────────────────────────────── */
+
+/* copied from psicom/chat's perf_badge component; its kit injects this via
+   a css module, this one keeps it here. --mjs-yellow is the readout amber
+   (psicom defines the same token in its storybook css) */
+:root {
+  --mjs-yellow: #f2c14e;
+}
+
+.perf-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+}
+
+.perf-badge .ph {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.perf-badge .perf-read {
+  font-variant-numeric: tabular-nums;
+  color: var(--mjs-yellow);
+}
+
+/* ── newsroom panel ──────────────────────────────────────────────────── */
+
+.news-card {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* the head opens the prose column and scrolls with it: headline,
+   byline under it */
+.news-head {
+  margin: 0 0 16px;
+}
+
+.news-title {
+  margin: 0 0 4px;
+  max-width: 650px;
+  font-size: 28.5px;
+  line-height: 1.3;
+  font-weight: 650;
+  letter-spacing: -0.1px;
+}
+
+/* scoped above `.news-body p` so the body's type doesn't override it;
+   no font-size here — the byline wears the prose's */
+.news-body .news-byline {
+  margin: 0;
+  max-width: 650px;
+  font-style: italic;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+/* the source link trails the prose, left-aligned in the article column */
+.news-body .news-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 0;
+  padding: 2px 8px;
+}
+
+/* article column + headline rail */
+.news-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 16px;
+}
+
+/* the prose sets its own measure; wrapping is the browser's job —
+   no <br>, no <pre>, no fixed line breaks */
+.news-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 6px 24px 2px;
+  /* the prose measure: paragraphs, byline and the source button all
+     inherit this size */
+  font-size: 18px;
+}
+
+.news-body p {
+  margin: 0 0 1.15em;
+  max-width: 650px;
+  font-family: Georgia, "Times New Roman", Times, serif;
+  line-height: 1.7;
+  color: var(--text);
+}
+
+/* the lede gets a touch more presence — direct children only, so the
+   byline inside .news-head doesn't pick it up */
+.news-body > p:first-of-type {
+  font-size: 19px;
+}
+
+/* the agent's markdown summary, between headline and prose */
+.news-summary {
+  max-width: 650px;
+  margin: 0 0 18px;
+  padding: 10px 14px;
+  background: var(--panel-2);
+  border-left: 2px solid var(--accent);
+  border-radius: 0 8px 8px 0;
+}
+
+.news-summary p {
+  margin: 0;
+}
+
+.news-summary p + p {
+  margin-top: 8px;
+}
+
+.news-summary code {
+  font-family: var(--mono);
+  font-size: 0.85em;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+
+/* the agent's one-sentence political takes: blockquote-style panels in
+   the summary's idiom, the border color carrying the party while the
+   text stays prose-colored */
+.news-takes {
+  max-width: 650px;
+  margin: 0 0 18px;
+  display: grid;
+  gap: 8px;
+}
+
+.news-take {
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--panel-2);
+  border-left: 2px solid;
+  border-radius: 0 8px 8px 0;
+  /* no font-size/line-height/family here: as a <p> inside .news-body the
+     takes pick up the article prose's type exactly */
+}
+
+.news-body .news-take-rep {
+  border-left-color: var(--err);
+}
+
+.news-body .news-take-dem {
+  border-left-color: var(--busy);
+}
+
+.news-side {
+  flex: none;
+  width: 280px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-left: 1px solid var(--line);
+  padding: 2px 2px 24px 14px;
+}
+
+.news-side-head {
+  margin: 0 0 6px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+/* the headline the open article belongs to; rows inset from the rail edge */
+.news-side .news-row {
+  padding-left: 10px;
+}
+
+.news-side .news-row[data-sel="1"] {
+  background: var(--panel-2);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* the filings rail sits under the headlines in the same scroll region;
+   its head gets a little breathing room from the rail above */
+.news-side .filings-head {
+  margin-top: 14px;
+}
+
+.news-side .filing-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 10px 4px 10px;
+  text-decoration: none;
+  color: var(--text);
+  font-size: 11px;
+}
+
+.news-side .filing-row:hover .filing-form {
+  color: var(--accent-2);
+}
+
+.news-side .filing-row[data-sel="1"] {
+  background: var(--panel-2);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.filing-form {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+
+.filing-date {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+
+/* an embedded EDGAR document fills the article pane */
+.filing-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 4px;
+  background: #fff;
+}
+
+.news-empty {
+  padding: 6px 0;
+  font-size: 12px;
+}
+
+.news-note {
+  padding: 10px 2px;
+  font-size: 13px;
+}
+
+/* the note's leading glyphs (spinner + robot while fetching) */
+.news-note .ph {
+  margin-right: 6px;
+  font-size: 15px;
+}
+
+/* the spinner glyph rotates — inline-block so the transform has a box
+   to act on (.ph leaves <i> inline, and transforms skip inline boxes) */
+.news-note .ph-spin {
+  display: inline-block;
+  animation: spin 0.9s linear infinite;
+}
+
+.chart {
+  flex: 1;
+  min-height: 0;
+  margin-top: 10px;
+}
+
+.chart svg.cc {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* right sidebar: full available height; the list scrolls past the fold */
+.side {
+  flex: none;
+  width: 320px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.side .card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.qrows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* ── scrollbars: dark, thin, rounded, arrow-less (apple style) ───────── */
+
+/* The standard `scrollbar-width` / `scrollbar-color` properties must stay at
+   `auto` in Blink: as soon as either is set (Chrome 121+) the engine ignores
+   every ::-webkit-scrollbar* rule below and paints the *native* scrollbar,
+   which on Linux/Electron carries stepper arrows. They are therefore scoped to
+   Gecko, which has no ::-webkit-scrollbar and needs them instead. */
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(140, 160, 180, 0.35);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(140, 160, 180, 0.6);
+  background-clip: padding-box;
+}
+/* no arrows in any button variant, no corner block */
+*::-webkit-scrollbar-button,
+*::-webkit-scrollbar-button:single-button,
+*::-webkit-scrollbar-button:double-button,
+*::-webkit-scrollbar-button:start,
+*::-webkit-scrollbar-button:end,
+*::-webkit-scrollbar-button:vertical:start:decrement,
+*::-webkit-scrollbar-button:vertical:start:increment,
+*::-webkit-scrollbar-button:vertical:end:decrement,
+*::-webkit-scrollbar-button:vertical:end:increment,
+*::-webkit-scrollbar-button:horizontal:start:decrement,
+*::-webkit-scrollbar-button:horizontal:start:increment,
+*::-webkit-scrollbar-button:horizontal:end:decrement,
+*::-webkit-scrollbar-button:horizontal:end:increment,
+*::-webkit-scrollbar-corner {
+  display: none;
+  width: 0;
+  height: 0;
+  background: transparent;
+}
+
+@supports (-moz-appearance: none) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(140, 160, 180, 0.35) transparent;
+  }
+}
+
+/* ── candlestick panel ───────────────────────────────────────────────── */
+
+
+.chart-note {
+  padding: 30px 10px;
+  text-align: center;
+}
+
+/* candle bodies / wicks: green up, red down (close vs open) */
+.cc .cc-b.cc-up,
+.cc .cc-w.cc-up {
+  fill: var(--ok);
+  stroke: var(--ok);
+}
+
+.cc .cc-b.cc-dn,
+.cc .cc-w.cc-dn {
+  fill: var(--err);
+  stroke: var(--err);
+}
+
+.cc .cc-w {
+  stroke-width: 1;
+}
+
+/* volume bars in the band under the price scale */
+.cc .cc-vol {
+  opacity: 0.4;
+}
+
+.cc .cc-vol.cc-up {
+  fill: var(--ok);
+}
+
+.cc .cc-vol.cc-dn {
+  fill: var(--err);
+}
+
+.cc .cc-b {
+  stroke: none;
+}
+
+.cc .cc-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.cc .cc-lbl {
+  fill: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+/* crosshair: dashed h/v lines + axis value labels, direct-DOM written by
+   chart.rs on mousemove (m-js never sees them) */
+.cc .cc-cross-h,
+.cc .cc-cross-v {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.cc .cc-cross-bg {
+  fill: var(--panel-2);
+  stroke: var(--line-2);
+  stroke-width: 1;
+}
+
+.cc .cc-cross-lbl {
+  fill: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.cc .cc-ohlc {
+  fill: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+/* the readout's price values, tinted by the candle's direction:
+   light green up, light red down (same split as the candle bodies) */
+.cc .cc-ohlc-up {
+  fill: #8ee6b0;
+}
+
+.cc .cc-ohlc-dn {
+  fill: #ffa1a1;
+}
+
+.cc .cc-last {
+  /* last-price line: light green and dotted, so it reads apart from the
+     gray dashed crosshair */
+  stroke: #8ee6b0;
+  stroke-width: 1;
+  stroke-dasharray: 1 4;
+  stroke-linecap: round;
+}
+
+/* its axis chip: light-green bg, white text — the exact current price,
+   labelled like the crosshair labels its own lines */
+.cc .cc-last-bg {
+  fill: #8ee6b0;
+}
+
+.cc .cc-last-lbl {
+  fill: #14532d;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+/* ── range measurement tool (shift+drag) ───────────────────────────────
+   the rectangle, the axis highlights between its two points, the axis
+   start/end values, and the tooltip above it — all direct-DOM written,
+   m-js never sees the nodes */
+.cc .cc-range-bands,
+.cc .cc-range-rect,
+.cc .cc-range-axlbls,
+.cc .cc-range-tip {
+  pointer-events: none;
+}
+
+.cc .cc-range-band-x,
+.cc .cc-range-band-y {
+  fill: #5b9dff;
+  opacity: 0.2;
+}
+
+/* solid rounded chip behind each axis value — the crosshair's line-label
+   treatment — so the values stay readable over gridlines and the date
+   row */
+.cc .cc-range-axbg {
+  fill: var(--panel-2);
+  stroke: var(--line-2);
+  stroke-width: 1;
+}
+
+.cc .cc-range-axlbl {
+  fill: #8ab8ff;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.cc .cc-range-tip-bg {
+  fill: var(--panel);
+  fill-opacity: 0.95;
+  stroke-width: 1;
+}
+
+.cc .cc-range-tip-txt {
+  fill: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+/* ── quote sidebar ───────────────────────────────────────────────────── */
+
+.qhead,
+.qrow {
+  position: relative;
+  display: grid;
+  /* symbol flexible; fixed numeric widths keep LAST / CHG / CHG% in even,
+     aligned columns; the × leaves the grid flow (absolute) and lives in a
+     reserved right padding zone, so no gap sits after CHG% when it hides */
+  grid-template-columns: minmax(56px, 1fr) 54px 42px 48px;
+  gap: 10px;
+  align-items: center;
+}
+
+.qhead {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel);
+  padding: 6px 26px 8px 10px;
+  border-bottom: 1px solid var(--line-2);
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+/* the column heads sort the table — click cycles asc → desc → off;
+   nowrap keeps label + caret on one line even at the tightest column */
+.qhead span {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+/* the sort caret: hidden until its column is the sorted one */
+.qhead i.q-sort {
+  display: none;
+  margin-left: 4px;
+}
+
+.qhead i.q-sort.on {
+  display: inline;
+}
+
+.qhead .r,
+.qrow .q-price,
+.qrow .q-chg,
+.qrow .q-chgpct {
+  text-align: right;
+}
+
+.qrow {
+  padding: 9px 26px 9px 10px;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  cursor: pointer;
+}
+
+/* drag & drop reorder: ghost the picked-up row, mark the drop edge */
+.qrow.qrow-drag {
+  opacity: 0.45;
+}
+
+.qrow.drop-before {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.qrow.drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+.qrow:last-child {
+  border-bottom: none;
+}
+
+.qrow:hover {
+  background: var(--panel-2);
+}
+
+/* the charted ticker */
+.qrow[data-sel="1"] {
+  background: var(--panel-2);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.q-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* tradingview logo artwork; hidden until /api/logo answers */
+.q-logo {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  flex: none;
+}
+
+.title-logo {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  vertical-align: middle;
+}
+
+.q-sym {
+  font-size: 14px;
+  letter-spacing: 0.2px;
+}
+
+/* in-place symbol editor (dblclick on the symbol) */
+.q-edit {
+  width: 84px;
+  padding: 1px 6px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.q-edit:focus {
+  outline: none;
+}
+
+.q-price {
+  font-size: 13px;
+}
+
+.q-chg,
+.q-chgpct {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* day direction colours the two change columns: green up, red down.
+   the price cell stays white + tick-flash; Chg / Chg% carry the sign so
+   the row needs no direction arrow */
+.qrow[data-dir="up"] .q-chg,
+.qrow[data-dir="up"] .q-chgpct {
+  color: var(--ok);
+}
+
+.qrow[data-dir="down"] .q-chg,
+.qrow[data-dir="down"] .q-chgpct {
+  color: var(--err);
+}
+
+/* tick-flash price: flash.rs paints one span per character; digits that
+   moved since the last quote take the move's colour, unchanged inherit */
+.q-price .pc-u {
+  color: var(--ok);
+}
+
+.q-price .pc-d {
+  color: var(--err);
+}
+
+/* upstream failing but cache warm — values dimmed, not blanked */
+.qrow[data-state="stale"] .q-price,
+.qrow[data-state="stale"] .q-chg,
+.qrow[data-state="stale"] .q-chgpct,
+.qrow[data-state="stale"] .q-sym {
+  opacity: 0.45;
+}
+
+/* market shut — the price is the last print, not a live tick. A weekend
+   board mixes these with 24/7 crypto rows (BTCUSD), so the cue has to be
+   per row: the closed ones sit back a little, the live ones stay bright.
+   The row tooltip says when the last print landed. */
+.qrow[data-session="out_of_session"] .q-price {
+  opacity: 0.72;
+}
+
+/* ticker the source does not know */
+.qrow[data-state="unknown"] .q-price,
+.qrow[data-state="unknown"] .q-chg,
+.qrow[data-state="unknown"] .q-chgpct,
+.qrow[data-state="unknown"] .q-sym {
+  color: var(--muted);
+}
+
+.q-x {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  padding: 2px 4px;
+}
+
+.qrow:hover .q-x,
+.q-x:focus-visible {
+  opacity: 1;
+}
+
+/* ── add-ticker bar ──────────────────────────────────────────────────── */
+
+.addbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0 0 10px;
+}
+
+/* live uniqueness hint: hidden until the draft names a listed symbol */
+.addbar .addwarn {
+  display: none;
+  color: var(--mjs-yellow);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.addbar .addwarn.on {
+  display: inline;
+}
+
+/* icon-only add button, right-aligned in the quotes card title */
+.card-title .q-add {
+  padding: 4px 8px;
+}
+
+/* the brand icon is the connection status light (see topbar): one hue per
+   store statusTone; kit.css's accent colour stays the no-tone fallback */
+.brand i.ok {
+  color: var(--ok);
+}
+.brand i.busy {
+  color: var(--busy);
+}
+.brand i.warn {
+  color: var(--warn);
+}
+.brand i.err {
+  color: var(--err);
+}
+.brand i.idle {
+  color: var(--muted);
+}
+
+.addform {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.addinput {
+  height: var(--ctl-h);
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 0 10px;
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.addinput::placeholder {
+  color: var(--muted);
+}
+
+.addinput:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* ── misc ────────────────────────────────────────────────────────────── */
+
+.empty {
+  padding: 26px 10px;
+  text-align: center;
+  color: var(--text);
+}
+
+.feederr {
+  margin: 10px 2px 0;
+  color: var(--err);
+  font-size: 12px;
+  font-family: var(--mono);
+}
+
+.feederr.warn {
+  color: var(--warn);
+}
+
+.chart .feederr {
+  margin: 0 2px 6px;
+}
+
+.story-note {
+  margin: 0 0 12px;
+  line-height: 1.5;
+}
+
+.qrows.demo {
+  border: 1px dashed var(--line-2);
+  border-radius: 8px;
+  padding: 4px 6px;
+}
+/* ── sidebar panes + resizable split ─────────────────────────────────── */
+
+.side-card {
+  min-height: 0;
+}
+
+.pane-top {
+  /* shrinkable: when the column is shorter than split + splitter + the
+     info pane's floor, the quotes pane gives up height instead of spilling
+     its rows past the card — the rows scroll inside, as designed */
+  flex: 0 1 auto;
+  height: var(--split, 420px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* the grabber on the dividing line */
+.splitter {
+  flex: none;
+  height: 12px;
+  margin: 2px 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+.splitter::before {
+  content: "";
+  width: 44px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line-2);
+}
+
+.splitter:hover::before,
+.splitter:active::before {
+  background: var(--accent);
+}
+
+.pane-bottom {
+  /* basis 0, not auto: auto would resolve to the info pane's max-content
+     height and invent overflow that shrinks the quotes pane below its
+     saved split even when the column has room; grow 1 + min 120 keep the
+     info pane filling what is left and never squeezing it away */
+  flex: 1 1 0%;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+}
+
+.info {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.info-g {
+  margin: 10px 0 4px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.info-row {
+  display: flex;
+  gap: 8px;
+  padding: 3px 0;
+  border-bottom: 1px dashed var(--line);
+  font-size: 12px;
+}
+
+.info-k {
+  flex: 0 0 42%;
+  color: var(--muted);
+}
+
+.info-v {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.info-d {
+  margin: 8px 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* news headlines inside the info pane */
+.news-row {
+  display: block;
+  padding: 4px 0;
+  border-bottom: 1px dashed var(--line);
+  text-decoration: none;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.news-row:hover .news-t {
+  color: var(--accent-2);
+}
+
+.news-t {
+  display: block;
+  line-height: 1.35;
+}

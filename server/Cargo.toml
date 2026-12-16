@@ -1,0 +1,19 @@
+[package]
+name = "stock-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "stock watchlist backend — Yahoo quote poller + SSE fan-out on the rustex1 devserver"
+
+[[bin]]
+name = "stock-server"
+path = "src/main.rs"
+
+[dependencies]
+rustex1-devserver = { path = "../vendor/rustex1/devserver" }
+agl = { path = "../../agl-rs" }
+tokio = { version = "1", features = ["rt", "net", "time"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+rusqlite = "0.42"
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }

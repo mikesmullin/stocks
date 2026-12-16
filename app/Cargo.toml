@@ -1,0 +1,21 @@
+[package]
+name = "stock-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "stock watchlist frontend — rustex1 kit app; SSE-driven quote rows with direct-DOM fast updates"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustex1-kit = { path = "../vendor/rustex1/kit" }
+wasm-bindgen = "=0.2.129"
+js-sys = "=0.3.106"
+web-sys = { version = "=0.3.106", features = [
+    "Window",
+    "Document",
+    "Element",
+    "EventSource",
+    "Storage",
+] }
