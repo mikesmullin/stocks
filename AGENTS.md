@@ -16,14 +16,14 @@ edit app/**.rs ─► cargo (wasm32) ─► wasm-bindgen ─► web/pkg/*
       │
       │  GET /api/quotes?symbols=AAPL,SPCX   (text/event-stream, 1 Hz)
       ▼
- Yahoo v7 batch (cookie+crumb)  ─fail─►  v8 chart per symbol (no auth)
-      │                                   │
-      └──────────► Hub cache ◄────────────┘
-                   (union of all subscribers, 1 request/cycle)
+ TradingView quote websocket (push-per-trade, pre/post-market)
+      │
+      └──────────► Hub cache
+                   (union of all subscribers, 1 pull/cycle)
 
       │  GET /api/candles?symbol=AAPL      (JSON, ~65 daily OHLC bars)
       ▼
- Yahoo v8 chart ?range=3mo&interval=1d ─► 10-min cache ─► SVG in the browser
+ TradingView chart websocket ─► SQLite cache (1-week TTL + delta) ─► SVG in the browser
 ```
 
 ## Run it
@@ -71,18 +71,21 @@ Researched Dec 2026 (web research + live probes from this machine):
 | Stooq CSV | free key + CAPTCHA since ~Mar 2026 | daily EOD | the un-keyed 200 is a JavaScript proof-of-work page, not CSV — dead for scripts |
 | Twelve Data / FMP / Alpha Vantage | key | real-time / EOD / 25 req·day⁻¹ | Twelve Data (800 credits·day⁻¹, 5 000 bars/call) is the best keyed fallback; the others can't feed anything live |
 
-Both Yahoo routes are unofficial (the reverse-engineered feeds the public
-scrapers drive) — personal, low-volume use only. Live probe at build time:
-`regularMarketTime` matched the wall clock to the second, and the chart
-endpoint returned 65 daily bars in one request.
+Yahoo and Nasdaq were removed as sources (Dec 2026). Both resolved a bare
+aliased ticker to a same-named US stock — `GOLD` came back as the NYSE-listed
+Gold.com, Inc. (~$40) instead of the metal (~$3,800) — and the candle merge
+then mixed the two price scales into one series. TradingView's quote and
+chart websockets, resolved through the same `logos::ALIASES` table, are the
+only market-data sources now, so the chart, the quote and the info pane
+always describe the same instrument.
 
-The poller fetches the **union of all subscribers' symbols once per cycle**
-(yahoo batch first, chart fallback on non-throttle failures, nasdaq as the
-last host), so while at least one tab is connected, at most one upstream
-request per second fans out to all N tabs instead of one request per tab. Candle requests go
-to nasdaq first and yahoo second, each behind its own 30 s cooldown after a
-failure. Unpriced symbols come back as `state:"unknown"`; a cache older than
-5 s is flagged `state:"stale"` and dimmed rather than blanked.
+The poller pulls the **union of all subscribers' symbols once per cycle**
+from the TradingView quote socket — one persistent websocket the whole
+process shares — so every tab reads the same hub cache over SSE instead of
+fetching its own. Candle requests go to the TradingView chart websocket,
+behind a 30 s cooldown after a failure. Unpriced symbols come back as
+`state:"unknown"`; a cache older than 5 s is flagged `state:"stale"` and
+dimmed rather than blanked.
 
 Candle history is cached in **SQLite** (`tmp/stock.db`, table `candles`:
 symbol → payload + fetch timestamp) with a **one-week expiry**: inside the
@@ -99,16 +102,15 @@ title carries the company's full name (from the quote feed via
 `chart::remember_name`), with the ticker as the native tooltip on the
 watchlist symbol and as the title's fallback until a name is known.
 
-Every outbound HTTP request — nasdaq, yahoo, TradingView symbol-search, the
-logo CDN, and the TradingView websocket handshake — carries the User-Agent of
+Every outbound HTTP request — TradingView symbol-search, the logo CDN, and
+the TradingView websocket handshake — carries the User-Agent of
 the operator's Zen browser, hardcoded in `server/src/net.rs` (captured by
 pointing Zen at a local listener and reading the header it emitted):
 `Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0`.
 every module's client builder references `net::USER_AGENT`; nothing else sets a UA.
 
-The candle **source chain** is tradingview → nasdaq → yahoo, each behind its
-own 30 s per-source cooldown, because nasdaq and yahoo have each 429'd this
-box at various points. TradingView has no REST endpoint for history: the
+The candle **source** is the TradingView chart websocket, behind a 30 s
+cooldown after a failure. TradingView has no REST endpoint for history: the
 chart page streams bars over an unauthenticated websocket
 (`wss://data.tradingview.com/socket.io/websocket`, length-prefixed `~m~`
 frames, `~h~` heartbeats echoed back), so `tvcandles.rs` speaks that protocol
@@ -163,15 +165,11 @@ internet-facing HTTP(S) and WS handshakes count; local SQLite,
 server→client SSE, frames on an already-open socket, and the loopback
 model gateway do not.
 
-Yahoo throttles by IP once a keyless endpoint is hammered — this box hit that
-wall mid-development (429s on both routes). The server therefore:
+TradingView is the only market-data source now, so there is no cross-host
+fallback to ride out a throttle: the quote socket reconnects with its own
+backoff, and candle fetches sit behind a 30 s cooldown. The server still:
 
-- backs the poll interval up ×2 per failing cycle (cap 30 s), reset on
-  success; SSE keeps pushing the cache at 1 Hz either way;
-- skips the per-symbol chart fallback when the batch error looks like a
-  throttle (same IP, same wall);
-- rate-limits candle fetches: 30 s cooldown after any failure, 10-minute
-  cache per symbol;
+- rate-limits candle fetches: 30 s cooldown after any failure;
 - and, as a last resort, serves **labelled demo candles** — a seeded random
   walk, `demo: true` in the payload, an amber note on the chart, never
   cached, so real data wins the moment upstream answers.

@@ -2,18 +2,16 @@
 //!
 //! Source chain, first success wins:
 //!
-//!   1. **tradingview** — chart websocket (see tvcandles.rs); the one feed
-//!      neither of the others throttles
-//!   2. **nasdaq** — keyless daily OHLC from api.nasdaq.com's own frontend
-//!      endpoints (its own host, so a Yahoo throttle doesn't take the chart
-//!      down with it)
-//!   3. **yahoo** — v8 chart, no auth
-//!   4. **sqlite cache** — symbol → payload + fetch timestamp, trustworthy
+//!   1. **tradingview** — chart websocket (see tvcandles.rs); the only
+//!      market-data source, resolving bare tickers through the same
+//!      symbol-search + alias table the quotes use, so the chart and the
+//!      quote always describe the same instrument
+//!   2. **sqlite cache** — symbol → payload + fetch timestamp, trustworthy
 //!      for a week; inside the week a missing recent session is filled by a
 //!      **delta** fetch (a small recent window merged over the cached bars),
 //!      so the full history is fetched at most once per week per symbol
-//!   5. **demo** — labelled synthetic candles, opt-in only
-//!      (STOCK_DEMO_FALLBACK=1); by default a cold database with every
+//!   3. **demo** — labelled synthetic candles, opt-in only
+//!      (STOCK_DEMO_FALLBACK=1); by default a cold database with the
 //!      source down shows an empty chart plus the error line
 //!
 //! The cache is a SQLite database (`tmp/stock.db`, gitignored): one row per
@@ -30,7 +28,7 @@ use std::time::UNIX_EPOCH;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-use crate::{nasdaq, tvcandles, yahoo};
+use crate::tvcandles;
 
 /// Full-history window: ~65 trading days ≈ 3 months of daily bars.
 const FULL_BARS: usize = 70;
@@ -51,14 +49,24 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS candles (
     payload    TEXT NOT NULL
 )";
 
+/// One daily candle — the wire shape every source fills and the cache
+/// stores.
+#[derive(Clone)]
+pub struct Candle {
+    pub t: i64,
+    pub o: f64,
+    pub h: f64,
+    pub l: f64,
+    pub c: f64,
+    pub v: f64,
+}
+
 #[derive(Default)]
 pub struct Cache {
     /// lazily opened; None once if the database cannot be opened (the cache
     /// then degrades to "no persistence", upstream still works)
     db: Mutex<Option<Connection>>,
     tv_fail: AtomicU64,
-    nasdaq_fail: AtomicU64,
-    yahoo_fail: AtomicU64,
 }
 
 impl Cache {
@@ -144,8 +152,7 @@ pub fn handle(cache: &Cache, sym: &str) -> Value {
     let now = now_ms();
     let mut errs: Vec<String> = Vec::new();
 
-    // 1 · tradingview (primary — the one feed neither of the others
-    // throttles: nasdaq and yahoo have each 429'd this box at points)
+    // 1 · tradingview (the only market-data source)
     if cooled(cache.tv_fail.load(Ordering::Relaxed), now) {
         errs.push("tradingview: cooling down".to_string());
     } else {
@@ -162,47 +169,13 @@ pub fn handle(cache: &Cache, sym: &str) -> Value {
         }
     }
 
-    // 2 · nasdaq (fallback)
-    if cooled(cache.nasdaq_fail.load(Ordering::Relaxed), now) {
-        errs.push("nasdaq: cooling down".to_string());
-    } else {
-        match nasdaq::candles(sym, FULL_BARS) {
-            Ok((candles, source)) => {
-                let v = payload(sym, &candles, source);
-                cache.put(sym, &v);
-                return v;
-            }
-            Err(e) => {
-                cache.nasdaq_fail.store(now as u64, Ordering::Relaxed);
-                errs.push(format!("nasdaq: {e}"));
-            }
-        }
-    }
-
-    // 2 · yahoo chart (fallback)
-    if cooled(cache.yahoo_fail.load(Ordering::Relaxed), now) {
-        errs.push("yahoo: cooling down".to_string());
-    } else {
-        match yahoo::candles(sym, FULL_BARS) {
-            Ok(candles) => {
-                let v = payload(sym, &candles, "yahoo-chart");
-                cache.put(sym, &v);
-                return v;
-            }
-            Err(e) => {
-                cache.yahoo_fail.store(now as u64, Ordering::Relaxed);
-                errs.push(format!("yahoo: {e}"));
-            }
-        }
-    }
-
-    // 3 · the sqlite cache, however old
+    // 2 · the sqlite cache, however old
     if let Some(mut v) = cache.stored(sym) {
         v["error"] = json!(format!("{} — serving cached candles", errs.join(" | ")));
         return v;
     }
 
-    // 4 · labelled synthetic candles, opt-in only (STOCK_DEMO_FALLBACK=1):
+    // 3 · labelled synthetic candles, opt-in only (STOCK_DEMO_FALLBACK=1):
     //     a cold database with every source down shows an empty chart plus
     //     the error line rather than pretending to have data. Never cached —
     //     the next request retries upstream.
@@ -225,11 +198,11 @@ pub fn handle(cache: &Cache, sym: &str) -> Value {
 }
 
 /// Parse the cached payload back into candles.
-fn parse_bars(v: &Value) -> Option<Vec<yahoo::Candle>> {
+fn parse_bars(v: &Value) -> Option<Vec<Candle>> {
     let arr = v.get("candles")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for c in arr {
-        out.push(yahoo::Candle {
+        out.push(Candle {
             t: c.get("t")?.as_i64()?,
             o: c.get("o")?.as_f64()?,
             h: c.get("h")?.as_f64()?,
@@ -261,8 +234,9 @@ fn maybe_delta(cache: &Cache, sym: &str, v: &Value) -> Option<Value> {
     Some(out)
 }
 
-/// The recent window from the first source that is not cooling down.
-fn delta_fetch(cache: &Cache, sym: &str, now: u128) -> Option<Vec<yahoo::Candle>> {
+/// The recent window from tradingview. None when the fetch failed or the
+/// source is cooling down — the cache is served as-is either way.
+fn delta_fetch(cache: &Cache, sym: &str, now: u128) -> Option<Vec<Candle>> {
     if !cooled(cache.tv_fail.load(Ordering::Relaxed), now) {
         match tvcandles::candles(sym, DELTA_BARS) {
             Ok((c, _)) => return Some(c),
@@ -272,42 +246,24 @@ fn delta_fetch(cache: &Cache, sym: &str, now: u128) -> Option<Vec<yahoo::Candle>
             }
         }
     }
-    if !cooled(cache.nasdaq_fail.load(Ordering::Relaxed), now) {
-        match nasdaq::candles(sym, DELTA_BARS) {
-            Ok((c, _)) => return Some(c),
-            Err(e) => {
-                cache.nasdaq_fail.store(now as u64, Ordering::Relaxed);
-                eprintln!("[candles] delta nasdaq {sym}: {e}");
-            }
-        }
-    }
-    if !cooled(cache.yahoo_fail.load(Ordering::Relaxed), now) {
-        match yahoo::candles(sym, DELTA_BARS) {
-            Ok(c) => return Some(c),
-            Err(e) => {
-                cache.yahoo_fail.store(now as u64, Ordering::Relaxed);
-                eprintln!("[candles] delta yahoo {sym}: {e}");
-            }
-        }
-    }
     None
 }
 
 /// Delta over history: bars are keyed by trading day (UTC midnight), not by
-/// exact timestamp, because the sources stamp the same session differently —
-/// nasdaq at UTC midnight, tradingview/yahoo at the 9:30 ET open (13:30 UTC
-/// in EDT, 14:30 UTC in EST). Keying by day lets the delta revise a cached
-/// bar instead of duplicating it, and the merged bar keeps the day's midnight
-/// timestamp so the stored series stays consistent. A revision keeps the
+/// exact timestamp, because tradingview stamps a session at the 9:30 ET
+/// open (13:30 UTC in EDT, 14:30 UTC in EST) while the stored series keeps
+/// the day's midnight timestamp. Keying by day lets the delta revise a
+/// cached bar instead of duplicating it, and the merged bar keeps the day's
+/// midnight timestamp so the stored series stays consistent. A revision keeps the
 /// widest wicks — MAX of the highs, MIN of the lows — so a partial (e.g.
 /// intraday) snapshot never chops a wick the cached bar already drew; only
 /// the open/close/volume ride with the newest bar.
-fn merge_bars(base: &[yahoo::Candle], delta: &[yahoo::Candle]) -> Vec<yahoo::Candle> {
-    let mut map: std::collections::BTreeMap<i64, yahoo::Candle> =
+fn merge_bars(base: &[Candle], delta: &[Candle]) -> Vec<Candle> {
+    let mut map: std::collections::BTreeMap<i64, Candle> =
         std::collections::BTreeMap::new();
     for c in base.iter().chain(delta.iter()) {
         let day = c.t.div_euclid(86_400) * 86_400;
-        let mut bar: yahoo::Candle = c.clone();
+        let mut bar: Candle = c.clone();
         bar.t = day;
         if let Some(prev) = map.get(&day) {
             bar.h = prev.h.max(bar.h);
@@ -319,14 +275,14 @@ fn merge_bars(base: &[yahoo::Candle], delta: &[yahoo::Candle]) -> Vec<yahoo::Can
         }
         map.insert(day, bar);
     }
-    let mut out: Vec<yahoo::Candle> = map.into_values().collect();
+    let mut out: Vec<Candle> = map.into_values().collect();
     if out.len() > 400 {
         out.drain(..out.len() - 400);
     }
     out
 }
 
-fn payload(sym: &str, candles: &[yahoo::Candle], source: &str) -> Value {
+fn payload(sym: &str, candles: &[Candle], source: &str) -> Value {
     json!({
         "symbol": sym,
         "range": "3mo",
@@ -364,7 +320,7 @@ fn demo_payload(sym: &str, err: &str) -> Value {
     })
 }
 
-fn demo_candles(sym: &str) -> Vec<yahoo::Candle> {
+fn demo_candles(sym: &str) -> Vec<Candle> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
@@ -399,7 +355,7 @@ fn demo_candles(sym: &str) -> Vec<yahoo::Candle> {
         let close = (open * (1.0 + (rnd() - 0.48) * 0.04)).max(0.5);
         let hi = open.max(close) * (1.0 + rnd() * 0.02);
         let lo = open.min(close) * (1.0 - rnd() * 0.02);
-        out.push(yahoo::Candle {
+        out.push(Candle {
             t,
             o: open,
             h: hi,
@@ -416,8 +372,8 @@ fn demo_candles(sym: &str) -> Vec<yahoo::Candle> {
 mod tests {
     use super::*;
 
-    fn bar(t: i64, o: f64, h: f64, l: f64, c: f64) -> yahoo::Candle {
-        yahoo::Candle {
+    fn bar(t: i64, o: f64, h: f64, l: f64, c: f64) -> Candle {
+        Candle {
             t,
             o,
             h,

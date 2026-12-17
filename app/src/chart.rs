@@ -189,7 +189,7 @@ pub fn load(sym: &str) {
             })
         });
         bind_crosshair();
-        // which source served this chart (nasdaq / yahoo-chart / cache / demo)
+        // which source served this chart (tradingview / cache / demo)
         if let Some(el) = js::query("[data-chart-source]") {
             js::set_text(&el, &js::get_str(&v, "source"));
         }

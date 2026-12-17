@@ -3,20 +3,35 @@
 //!
 //! Clients connect with `GET /api/quotes?symbols=AAPL,MSFT` and receive one
 //! SSE `data:` frame per second holding a snapshot of their symbols. The
-//! poller fetches the **union** of all subscribed symbols once per cycle —
-//! one batch request no matter how many tabs are open — and every connected
-//! stream serves from the same cache.
+//! poller pulls the **union** of all subscribed symbols from the TradingView
+//! socket feed once per cycle, and every connected stream serves from the
+//! same cache.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rustex1_devserver::{Request, Stream};
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
 
 use crate::candles;
-use crate::nasdaq;
-use crate::yahoo::{self, Quote};
+
+/// A wire quote: the price + day-change fields every source fills and the
+/// SSE snapshot serves.
+pub struct Quote {
+    pub price: f64,
+    pub prev_close: f64,
+    pub change: f64,
+    pub change_pct: f64,
+    pub high: f64,
+    pub low: f64,
+    pub volume: f64,
+    pub currency: String,
+    /// Company name — a source may not carry one, so this may be empty;
+    /// the client keeps the last name it saw.
+    pub name: String,
+    pub market_time: i64,
+}
 
 /// A cache entry older than this is flagged `stale` (upstream is failing but
 /// the last known price is still better than a blank row).
@@ -93,26 +108,6 @@ impl Hub {
         v
     }
 
-    pub fn merge(&self, quotes: Vec<(String, Quote)>, source: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        let ts = now_ms();
-        for (sym, quote) in quotes {
-            inner.cache.insert(
-                sym,
-                Entry {
-                    quote,
-                    fetched_ms: ts,
-                    source: source.to_string(),
-                    session: String::new(),
-                    regular_close: 0.0,
-                },
-            );
-        }
-        inner.source = source.to_string();
-        inner.error.clear();
-        inner.seq += 1;
-    }
-
     /// Merge socket-fed quotes, carrying the session label and the
     /// regular-session close alongside the quote.
     pub fn merge_ws(&self, quotes: Vec<(String, Quote, String, f64)>, source: &str) {
@@ -132,12 +127,6 @@ impl Hub {
         }
         inner.source = source.to_string();
         inner.error.clear();
-        inner.seq += 1;
-    }
-
-    pub fn set_error(&self, msg: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.error = msg.to_string();
         inner.seq += 1;
     }
 
@@ -254,126 +243,88 @@ pub fn serve_sse(hub: &Arc<Hub>, req: &Request, out: &mut Stream<'_>) {
     let _ = out.finish();
 }
 
-/// The last daily candle's open with a real price — the chart's own
-/// "last day" — or None when nothing is cached or fetchable.
-fn day_open(cache: &candles::Cache, sym: &str) -> Option<f64> {
+/// The prior day's close — the reference CHG/CHG% are measured against —
+/// or None when nothing is cached or fetchable.
+fn prior_close(cache: &candles::Cache, sym: &str) -> Option<f64> {
     let v = candles::handle(cache, sym);
     let bars = v.get("candles").and_then(|c| c.as_array())?;
-    bars.iter().rev().find_map(|b| {
-        b.get("o").and_then(|o| o.as_f64())
-            .filter(|o| *o > 0.0)
-    })
+    // today's UTC midnight — the same day key merge_bars keys on: the
+    // source stamps a session at the 9:30 ET open (13:30/14:30 UTC), inside
+    // its own UTC day, so a bar at or after it is today's
+    let today = (now_ms() / 1000) as i64 / 86_400 * 86_400;
+    prior_close_from(bars, today)
 }
 
-/// CHG/CHG% become our own measurement: the last daily candle's open
-/// versus the current (after-hours included) price.
-fn rebase(q: &mut Quote, open: f64) {
-    q.change = q.price - open;
-    q.change_pct = if open > 0.0 {
-        q.change / open * 100.0
+/// The prior day's close from a daily series: the newest bar with a real
+/// close is the prior close itself when it is an older session (no bar for
+/// today yet — pre-market, or the source lags); when it is today's
+/// session, the newest close before it carries the prior close.
+fn prior_close_from(bars: &[Value], today: i64) -> Option<f64> {
+    let close = |b: &Value| {
+        b.get("c")
+            .and_then(|c| c.as_f64())
+            .filter(|c| *c > 0.0)
+    };
+    let (i, last) = bars
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, b)| close(b).is_some())?;
+    let is_today = last
+        .get("t")
+        .and_then(|t| t.as_i64())
+        .is_some_and(|t| t >= today);
+    if is_today {
+        bars[..i].iter().rev().find_map(|b| close(b))
+    } else {
+        close(last)
+    }
+}
+
+/// CHG/CHG% become our own measurement: the prior day's close versus the
+/// current (after-hours included) price.
+fn rebase(q: &mut Quote, prior: f64) {
+    q.change = q.price - prior;
+    q.change_pct = if prior > 0.0 {
+        q.change / prior * 100.0
     } else {
         0.0
     }
 }
 
-/// The background poller: every cycle, fetch the union of subscribed symbols
-/// (batch first, chart fallback) and fold the result into the cache.
+/// The background poller: every cycle, pull the socket feed's latest state
+/// for the subscribed symbols and fold it into the cache. TradingView is
+/// the only market-data source — symbols the socket does not cover simply
+/// have no quote (they read `pending`, then age like any gap).
 pub fn spawn_poller(hub: Arc<Hub>, feed: Arc<crate::tvws::Feed>, candle_cache: Arc<candles::Cache>) {
     std::thread::spawn(move || {
         let base_ms: u64 = poll_base_ms(std::env::var("STOCK_POLL_MS").ok());
-        // Upstream throttles free endpoints (429 / `chart.error`) once they
-        // are hammered, so a failing cycle doubles the interval — capped at
-        // 30 s — and a succeeding cycle resets it. The SSE streams keep
-        // pushing the cache at 1 Hz either way; quotes age into `stale`
-        // while the backoff rides out the throttle.
-        let mut cur_ms = base_ms;
-        let mut session = yahoo::Session::new();
         loop {
             let started = std::time::Instant::now();
             let symbols = hub.subscribed();
             if !symbols.is_empty() {
-                // the socket feed first: US equities live, extended hours
-                // included; HTTP fills whatever it does not cover
                 feed.set_symbols(&symbols);
-                let (mut ws_quotes, covered) = feed.take_for(&symbols);
+                let (mut ws_quotes, _covered) = feed.take_for(&symbols);
                 if !ws_quotes.is_empty() {
                     for (sym, q, _, _) in ws_quotes.iter_mut() {
-                        if let Some(open) = day_open(&candle_cache, sym) {
-                            rebase(q, open);
+                        if let Some(prior) = prior_close(&candle_cache, sym) {
+                            rebase(q, prior);
                         }
                     }
                     hub.merge_ws(ws_quotes, "tv-ws");
                 }
-                let rest: Vec<String> = symbols
-                    .iter()
-                    .filter(|s| !covered.contains(s))
-                    .cloned()
-                    .collect();
-                if rest.is_empty() {
-                    cur_ms = base_ms;
-                } else {
-                    match session.batch(&rest) {
-                        Ok((mut quotes, source)) => {
-                            for (sym, q) in quotes.iter_mut() {
-                                if let Some(open) = day_open(&candle_cache, sym) {
-                                    rebase(q, open);
-                                }
-                            }
-                            hub.merge(quotes, source);
-                            cur_ms = base_ms;
-                        }
-                        Err(batch_err) => {
-                            // a throttle means the per-symbol chart hits the
-                            // same wall — skip it and go to another host
-                            let mut done = false;
-                            if !yahoo::throttled(&batch_err) {
-                                if let Ok((mut quotes, source)) = yahoo::chart_all(&rest) {
-                                    for (sym, q) in quotes.iter_mut() {
-                                        if let Some(open) = day_open(&candle_cache, sym) {
-                                            rebase(q, open);
-                                        }
-                                    }
-                                    hub.merge(quotes, source);
-                                    done = true;
-                                }
-                            }
-                            if done {
-                                cur_ms = base_ms;
-                            } else {
-                                // nasdaq is a different host: the feed
-                                // survives a Yahoo throttle instead of going
-                                // stale
-                                match nasdaq::quotes(&rest) {
-                                    Ok((mut quotes, source)) => {
-                                        for (sym, q) in quotes.iter_mut() {
-                                            if let Some(open) = day_open(&candle_cache, sym) {
-                                                rebase(q, open);
-                                            }
-                                        }
-                                        hub.merge(quotes, source);
-                                        cur_ms = base_ms;
-                                    }
-                                    Err(nasdaq_err) => {
-                                        hub.set_error(&format!("{batch_err} | {nasdaq_err}"));
-                                        cur_ms = (cur_ms * 2).min(30_000);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
             let elapsed = started.elapsed().as_millis() as u64;
-            if elapsed < cur_ms {
-                std::thread::sleep(Duration::from_millis(cur_ms - elapsed));
+            if elapsed < base_ms {
+                std::thread::sleep(Duration::from_millis(base_ms - elapsed));
             }
         }
     });
 }
-/// The poll loop's base interval: 1 s default, never below 1 s — the loop
-/// must not outrun the shared upstream budget (net::pace) whatever
-/// STOCK_POLL_MS asks for, so at most one fetch round per second goes out
-/// while subscribers exist (and none goes out when the set is empty).
+/// The poll loop's base interval: 1 s default, never below 1 s — the SSE
+/// streams push the cache at 1 Hz anyway, so a faster pull of the socket
+/// feed's state would only spin (and no pull goes out when the set is
+/// empty).
 fn poll_base_ms(raw: Option<String>) -> u64 {
     raw.and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v >= 1_000)
@@ -392,5 +343,58 @@ mod tests {
         assert_eq!(poll_base_ms(Some("abc".into())), 1_000);
         assert_eq!(poll_base_ms(Some("1000".into())), 1_000);
         assert_eq!(poll_base_ms(Some("2000".into())), 2_000);
+    }
+
+    fn bar(t: i64, c: f64) -> Value {
+        json!({ "t": t, "o": c, "h": c, "l": c, "c": c, "v": 1.0 })
+    }
+
+    /// During today's session the newest bar is today's — the prior close
+    /// is the bar before it.
+    #[test]
+    fn prior_close_is_the_bar_before_today() {
+        let day = 1_797_811_200; // a UTC midnight
+        let bars = vec![bar(day - 86_400, 100.0), bar(day, 105.0)];
+        assert_eq!(prior_close_from(&bars, day), Some(100.0));
+    }
+
+    /// …including when today's bar is stamped at the 9:30 ET open rather
+    /// than midnight (the tradingview convention).
+    #[test]
+    fn prior_close_handles_open_stamped_bars() {
+        let day = 1_797_811_200;
+        let bars = vec![bar(day - 86_400, 100.0), bar(day + 52_200, 105.0)];
+        assert_eq!(prior_close_from(&bars, day), Some(100.0));
+    }
+
+    /// No bar for today yet (pre-market, or the source lags) — the newest
+    /// close is the prior close itself.
+    #[test]
+    fn prior_close_is_the_newest_bar_when_today_has_none() {
+        let day = 1_797_811_200;
+        let bars = vec![bar(day - 2 * 86_400, 95.0), bar(day - 86_400, 100.0)];
+        assert_eq!(prior_close_from(&bars, day), Some(100.0));
+    }
+
+    /// A bar without a real close is skipped: the prior close is the
+    /// newest close before today's bar.
+    #[test]
+    fn prior_close_skips_bars_without_a_close() {
+        let day = 1_797_811_200;
+        let bars = vec![
+            bar(day - 2 * 86_400, 95.0),
+            bar(day - 86_400, 0.0),
+            bar(day, 105.0),
+        ];
+        assert_eq!(prior_close_from(&bars, day), Some(95.0));
+    }
+
+    /// Nothing usable — no prior close to measure against.
+    #[test]
+    fn prior_close_is_none_without_a_real_close() {
+        let day = 1_797_811_200;
+        let bars = vec![bar(day, 0.0)];
+        assert_eq!(prior_close_from(&bars, day), None);
+        assert_eq!(prior_close_from(&[], day), None);
     }
 }

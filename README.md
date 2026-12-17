@@ -11,11 +11,10 @@ same live picture: the chart follows whichever quote you pick, moves are
 measured right on the chart, and a headline opens with its article already
 read.
 
-Everything runs on keyless sources (Yahoo, Nasdaq, TradingView) behind a
-single poller that fetches the union of all subscribers' symbols: while at
-least one tab is connected, the server makes at most one upstream request
-per second and fans the result out to all N tabs over SSE instead of one
-request per tab. Candle history is cached in SQLite and delta-refreshed; the newsroom hands
+Everything runs on keyless TradingView feeds — a persistent quote socket and
+on-demand chart sessions — behind a single poller that pulls the union of all
+subscribers' symbols: every tab reads the same hub cache over SSE instead of
+fetching its own. Candle history is cached in SQLite and delta-refreshed; the newsroom hands
 each headline to an agent that returns the article text. The frontend is Rust
 compiled to WebAssembly with hot reload: edit a source file and the running
 page swaps in the new build with state kept. No API keys, no accounts, no bill.

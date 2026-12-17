@@ -15,10 +15,9 @@
 //! (`[t,o,h,l,c,v]`), finished by `series_completed`. A bare ticker first
 //! goes through symbol-search (logos.rs) for its `EXCHANGE:TICKER` id.
 //!
-//! TradingView is the primary candle source because it is the one feed that
-//! neither of the other two throttles: nasdaq and yahoo have each 429'd this
-//! box at various points, and tv sits behind the same symbol-search the logos
-//! already use successfully.
+//! TradingView is the only candle source: it sits behind the same
+//! symbol-search the logos already use successfully, and resolves bare
+//! tickers through the same alias table the quotes use.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -29,7 +28,7 @@ use tungstenite::Message;
 
 use crate::logos;
 use crate::net;
-use crate::yahoo::Candle;
+use crate::candles::Candle;
 
 const WS_URL: &str =
     "wss://data.tradingview.com/socket.io/websocket?from=chart%2F&type=chart";

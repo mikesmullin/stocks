@@ -19,7 +19,8 @@
 //!
 //! Bare tickers resolve through symbol-search to their primary US listing
 //! (ANT is NASDAQ:ANT, not the CSE cross-listing or a PYTH oracle feed);
-//! whatever does not resolve is left to the HTTP poller in quotes.rs.
+//! whatever does not resolve simply has no quote — TradingView is the only
+//! market-data source.
 //! A handful of tickers name both a US stock and an instrument TradingView
 //! carries on a continuous feed (a metal, oil, crypto) — `logos::alias`
 //! settles those, because "primary US listing first" is how `GOLD` came back
@@ -33,7 +34,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::net;
-use crate::yahoo::Quote;
+use crate::quotes::Quote;
 
 const WS_URL: &str = "wss://data.tradingview.com/socket.io/websocket?from=chart%2F&type=chart";
 const SEARCH: &str = "https://symbol-search.tradingview.com/symbol_search/v3/";
@@ -118,7 +119,7 @@ impl Feed {
 
     /// Quotes for the symbols the socket covers, as
     /// (bare, quote, session, regular close); uncovered symbols are absent
-    /// and stay with the HTTP poller.
+    /// — there is no HTTP fallback, TradingView is the only source.
     pub fn take_for(
         &self,
         syms: &[String],

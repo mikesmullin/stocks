@@ -7,7 +7,8 @@
 //!   GET /api/quotes?symbols=AAPL,MSFT   SSE, one snapshot frame per second
 //!   GET /api/quotes.json?symbols=…      the same snapshot as plain JSON
 //!
-//! and the background poller that keeps the cache fed from Yahoo.
+//! and the background poller that keeps the cache fed from the TradingView
+//! socket feed.
 
 mod candles;
 mod filings;
@@ -16,11 +17,9 @@ mod metadata;
 mod news;
 mod net;
 mod newsroom;
-mod nasdaq;
 mod quotes;
 mod tvcandles;
 mod tvws;
-mod yahoo;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -38,7 +37,7 @@ fn main() {
     // included; the HTTP poller behind it fills whatever it does not cover
     let feed = Arc::new(tvws::Feed::new());
     tvws::spawn(Arc::clone(&feed));
-    // the poller rebases CHG/CHG% onto the last daily candle's open, so
+    // the poller rebases CHG/CHG% onto the prior day's close, so
     // the candles cache is shared with the chart's route below
     let candle_cache = Arc::new(candles::Cache::new());
     quotes::spawn_poller(Arc::clone(&hub), Arc::clone(&feed), Arc::clone(&candle_cache));
