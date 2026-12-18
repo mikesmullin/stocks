@@ -82,17 +82,109 @@ struct Candle {
     v: f64,
 }
 
-/// The charted candles plus the y scale they were drawn against — the
-/// crosshair handlers need both to map pointer coords back to data. The
-/// symbol it belongs to lets the live-tick folding check it, so a tick
-/// can't fold into a stale chart's candles while a fetch for another
-/// symbol is in flight.
+/// The charted candles and the symbol they belong to. The y scale lives
+/// in the view (see `View`); the symbol lets the live-tick folding check
+/// it, so a tick can't fold into a stale chart's candles while a fetch
+/// for another symbol is in flight.
 #[derive(Clone)]
 struct Plot {
     sym: String,
     cs: Vec<Candle>,
-    lo: f64,
-    hi: f64,
+}
+
+/// The chart's viewport: a window into the candles (time axis) and a
+/// window into the price scale (y axis). `offset` is the index of the
+/// leftmost visible candle (fractional, so panning is smooth), `count`
+/// the number of visible candles (the zoom level), `plo`/`phi` the
+/// visible price window. The default — and what Alt+R restores — is
+/// every candle at the full padded price range.
+#[derive(Clone, Copy)]
+struct View {
+    offset: f64,
+    count: f64,
+    plo: f64,
+    phi: f64,
+}
+
+thread_local! {
+    static VIEW: std::cell::RefCell<Option<View>> = std::cell::RefCell::new(None);
+}
+
+/// The view in force; a full view of `cs` when none is set yet.
+fn current_view(cs: &[Candle]) -> View {
+    VIEW.with(|v| v.borrow().clone()).unwrap_or_else(|| fit_view(cs))
+}
+
+/// A view showing every candle at the full padded price range.
+fn fit_view(cs: &[Candle]) -> View {
+    let (lo, hi) = range(cs);
+    View {
+        offset: 0.0,
+        count: cs.len() as f64,
+        plo: lo,
+        phi: hi,
+    }
+}
+
+/// Store `v` as the view in force.
+fn set_view(v: View) {
+    VIEW.with(|x| *x.borrow_mut() = Some(v));
+}
+
+/// Reset to the full view and store it (load, Alt+R); auto-scale back on.
+fn reset_view(cs: &[Candle]) -> View {
+    PRICE_AUTO.with(|a| a.set(true));
+    let v = fit_view(cs);
+    set_view(v);
+    v
+}
+
+/// Smallest number of candles the wheel may zoom in to.
+const MIN_BARS: f64 = 10.0;
+
+/// Bar spacing for a view: the plot width over the visible count.
+fn view_step(v: &View) -> f64 {
+    (W - ML - MR) / v.count.max(1.0)
+}
+
+/// Clamp a view's offset/count so the window stays inside the candles.
+fn clamp_view(v: &View, n: usize) -> View {
+    let n = n as f64;
+    let count = v.count.clamp(MIN_BARS.min(n), n);
+    let offset = v.offset.clamp(0.0, (n - count).max(0.0));
+    View {
+        offset,
+        count,
+        plo: v.plo,
+        phi: v.phi,
+    }
+}
+
+thread_local! {
+    /// Whether the price scale auto-fits the visible candles. A y-axis
+    /// drag turns it off (manual price zoom); Alt+R turns it back on.
+    static PRICE_AUTO: std::cell::Cell<bool> = std::cell::Cell::new(true);
+}
+
+/// The visible candle window [i0, i1) for a view.
+fn visible_range(cs: &[Candle], v: &View) -> (usize, usize) {
+    let n = cs.len();
+    let i0 = (v.offset.floor().clamp(0.0, n as f64)) as usize;
+    let i1 = ((v.offset + v.count).ceil().clamp(0.0, n as f64)) as usize;
+    (i0, i1)
+}
+
+/// Re-fit the price window to the visible candles while auto-scale is on.
+fn apply_auto_price(cs: &[Candle], mut v: View) -> View {
+    if PRICE_AUTO.with(|a| a.get()) {
+        let (i0, i1) = visible_range(cs, &v);
+        if i1 > i0 {
+            let (lo, hi) = range(&cs[i0..i1]);
+            v.plo = lo;
+            v.phi = hi;
+        }
+    }
+    v
 }
 
 /// Cached handles for the crosshair nodes of the svg on screen.
@@ -233,20 +325,18 @@ pub fn load(sym: &str) {
             });
         }
         let demo = js::flag(&v, "demo", false);
-        let svg = build_svg(&cs);
+        let view = reset_view(&cs);
+        let svg = build_svg(&cs, view);
         let html = if demo {
             format!("<p class=\"feederr warn\">{err}</p>{svg}")
         } else {
             svg
         };
         set_html(&html);
-        let (lo, hi) = range(&cs);
         PLOT.with(|p| {
             *p.borrow_mut() = Some(Plot {
                 sym: sym.to_string(),
                 cs: cs.clone(),
-                lo,
-                hi,
             })
         });
         bind_crosshair();
@@ -317,7 +407,7 @@ pub fn tick_last(sym: &str, price: f64) {
     // becomes the live price, wick stretches to include it. Only when
     // PLOT belongs to this symbol: during a symbol switch the old chart's
     // candles are still cached until the new response lands.
-    let scale = PLOT.with(|p| {
+    let folded = PLOT.with(|p| {
         let mut b = p.borrow_mut();
         let Some(pl) = b.as_mut() else {
             return None;
@@ -334,34 +424,45 @@ pub fn tick_last(sym: &str, price: f64) {
         if price < c.l {
             c.l = price;
         }
-        Some((c.o, c.h, c.l, pl.lo, pl.hi))
+        Some((c.o, c.h, c.l))
     });
-    let Some((o, h, l, lo, hi)) = scale.filter(|(_, _, _, lo, hi)| hi > lo) else {
+    let Some((o, h, l)) = folded else {
         return;
     };
+    // the y scale is the chart's visible price window; a tick that leaves
+    // it still folds into the data, the line/chip clamp to the band
+    let Some(view) = VIEW.with(|v| *v.borrow()) else {
+        return;
+    };
+    if !(view.phi > view.plo) {
+        return;
+    }
 
-    let ph = H - MT - MB;
-    let y = |p: f64| MT + (hi - p) / (hi - lo) * (ph * VOL_FRAC);
+    let ph_price = (H - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    let y = |p: f64| MT + (view.phi - p) / span * ph_price;
 
     // the last candle in place: wick line + body rect, the same nodes the
-    // draw pass wrote — the class flips if the live close crossed the open
+    // draw pass wrote — the class flips if the live close crossed the open.
+    // Only while the last candle is in the visible window (it carries the
+    // -last marker); a scrolled-off candle repaints on the next view change.
     let cls = if price >= o { "cc-up" } else { "cc-dn" };
-    if let Some(wick) = node_last(".cc-w") {
-        js::set_attr(&wick, "class", &format!("cc-w {cls}"));
+    if let Some(wick) = js::query(".cc-w-last") {
+        js::set_attr(&wick, "class", &format!("cc-w {cls} cc-w-last"));
         js::set_attr(&wick, "y1", &num(y(h)));
         js::set_attr(&wick, "y2", &num(y(l)));
     }
-    if let Some(body) = node_last(".cc-b") {
+    if let Some(body) = js::query(".cc-b-last") {
         let yo = y(o);
         let yc = y(price);
-        js::set_attr(&body, "class", &format!("cc-b {cls}"));
+        js::set_attr(&body, "class", &format!("cc-b {cls} cc-b-last"));
         js::set_attr(&body, "y", &num(yo.min(yc)));
         js::set_attr(&body, "height", &num((yo - yc).abs().max(1.0)));
     }
 
     // last-price line + axis chip on the same scale, clamped to the price
     // band so the chip rides the axis even when the tick leaves the range
-    let yc = y(price).clamp(MT, MT + ph * VOL_FRAC);
+    let yc = y(price).clamp(MT, MT + ph_price);
     if let Some(line) = js::query(".cc-last") {
         js::set_attr(&line, "y1", &num(yc));
         js::set_attr(&line, "y2", &num(yc));
@@ -388,17 +489,6 @@ pub fn tick_last(sym: &str, price: f64) {
             }
         }
     }
-}
-
-/// The last node matching `sel` in the document — the last candle's
-/// wick/body; `None` until the chart is painted.
-fn node_last(sel: &str) -> Option<JsValue> {
-    let list = js::query_all(sel)?;
-    let n = js::get_num(&list, "length");
-    if n == 0.0 {
-        return None;
-    }
-    Some(js::get(&list, &((n - 1.0) as usize).to_string()))
 }
 
 // ── range tool (SHIFT+LMB drag) ────────────────────────────────────────────
@@ -447,6 +537,34 @@ thread_local! {
     static RANGE_WIRED: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
+/// Which axis (if any) is being dragged to pan the chart.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum PanAxis {
+    #[default]
+    None,
+    /// bottom time scale — zoom bar spacing
+    X,
+    /// right price scale — zoom the price range
+    Y,
+}
+
+#[derive(Default)]
+struct Pan {
+    axis: PanAxis,
+    sx: f64,
+    sy: f64, // cursor at drag start, viewBox coords
+    // view snapshot at drag start — panning works off the delta, so the
+    // chart never drifts from accumulated float error
+    offset: f64,
+    count: f64,
+    plo: f64,
+    phi: f64,
+}
+
+thread_local! {
+    static PAN: std::cell::RefCell<Pan> = std::cell::RefCell::new(Pan::default());
+}
+
 /// Increase is blue, decrease red (anchor below the settled point is an
 /// increase); the axis highlight is always blue.
 const R_BLUE: &str = "#5b9dff";
@@ -478,11 +596,19 @@ fn wire_range() {
     RANGE_WIRED.with(|w| w.set(true));
 
     let mv = js::fn1(|ev: JsValue| {
-        range_move(&ev);
+        if PAN.with(|p| p.borrow().axis != PanAxis::None) {
+            pan_move(&ev);
+        } else {
+            range_move(&ev);
+        }
         JsValue::UNDEFINED
     });
     let up = js::fn1(|ev: JsValue| {
-        range_up(&ev);
+        if PAN.with(|p| p.borrow().axis != PanAxis::None) {
+            pan_up(&ev);
+        } else {
+            range_up(&ev);
+        }
         JsValue::UNDEFINED
     });
     let key = js::fn1(|ev: JsValue| {
@@ -558,18 +684,31 @@ fn range_up(ev: &JsValue) {
     }
 }
 
-/// Window keydown: ESC cancels an in-progress measurement — a held drag
-/// or an armed rectangle.
+/// Window keydown: Alt+R resets the chart scales (time back to the full
+/// window, price re-fit to it); ESC cancels an in-progress measurement —
+/// a held drag or an armed rectangle.
 fn range_key(ev: &JsValue) {
-    if js::get_str(ev, "key") == "Escape"
+    let key = js::get_str(ev, "key");
+    if js::get_bool(ev, "altKey") && (key == "r" || key == "R") {
+        let _ = js::call(ev, "preventDefault", &[]);
+        if let Some(plot) = PLOT.with(|p| p.borrow().clone()) {
+            if !plot.cs.is_empty() {
+                reset_view(&plot.cs);
+                repaint();
+            }
+        }
+        return;
+    }
+    if key == "Escape"
         && RANGE.with(|r| matches!(r.borrow().state, RState::Drag | RState::Armed))
     {
         reset_range();
     }
 }
 
-/// Client coords → viewBox coords, clamped to the plot area.
-fn view_xy(ev: &JsValue) -> Option<(f64, f64)> {
+/// Client coords → viewBox coords, unclamped — the axis-pan and wheel
+/// handlers need the raw position (the margins are valid drag targets).
+fn view_xy_raw(ev: &JsValue) -> Option<(f64, f64)> {
     let H = chart_h();
     let svg = js::query("[data-chart] svg")?;
     let rect = js::call(&svg, "getBoundingClientRect", &[]);
@@ -584,6 +723,13 @@ fn view_xy(ev: &JsValue) -> Option<(f64, f64)> {
     let oy = (rh - H * scale) / 2.0;
     let x = (js::get_num(ev, "clientX") - js::get_num(&rect, "left") - ox) / scale;
     let y = (js::get_num(ev, "clientY") - js::get_num(&rect, "top") - oy) / scale;
+    Some((x, y))
+}
+
+/// Client coords → viewBox coords, clamped to the plot area.
+fn view_xy(ev: &JsValue) -> Option<(f64, f64)> {
+    let H = chart_h();
+    let (x, y) = view_xy_raw(ev)?;
     Some((x.clamp(ML, W - MR), y.clamp(MT, H - MB)))
 }
 
@@ -594,6 +740,20 @@ fn view_xy(ev: &JsValue) -> Option<(f64, f64)> {
 fn on_down(ev: &JsValue) {
     if js::get_num(ev, "button") != 0.0 {
         return;
+    }
+    // axis drags: the bottom time scale zooms bar spacing, the right
+    // price scale zooms the price range. Checked before the range tool so
+    // a drag that starts on an axis never measures.
+    let H = chart_h();
+    if let Some((x, y)) = view_xy_raw(ev) {
+        if y > H - MB {
+            start_pan(PanAxis::X, x, y, ev);
+            return;
+        }
+        if x > W - MR {
+            start_pan(PanAxis::Y, x, y, ev);
+            return;
+        }
     }
     if !js::get_bool(ev, "shiftKey") {
         let settled = RANGE.with(|r| {
@@ -631,6 +791,149 @@ fn on_down(ev: &JsValue) {
     draw_range();
 }
 
+/// Begin an axis drag: snapshot the view, remember the grab point, and
+/// hand the cursor to the window-level drag handlers (wire_range).
+fn start_pan(axis: PanAxis, x: f64, y: f64, ev: &JsValue) {
+    let _ = js::call(ev, "preventDefault", &[]);
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    if plot.cs.is_empty() {
+        return;
+    }
+    let view = current_view(&plot.cs);
+    PAN.with(|p| {
+        *p.borrow_mut() = Pan {
+            axis,
+            sx: x,
+            sy: y,
+            offset: view.offset,
+            count: view.count,
+            plo: view.plo,
+            phi: view.phi,
+        }
+    });
+    on_leave(); // the crosshair yields to the pan
+    wire_range();
+}
+
+/// Window mousemove while an axis drag is live. X zooms the time axis
+/// anchored at the right edge (bar spacing scales with the distance from
+/// it — drag left = farther = zoom in); Y zooms the price range around
+/// its centre (drag down = shrink, up = expand) and switches the price
+/// scale to manual. Both work off the drag-start snapshot.
+fn pan_move(ev: &JsValue) {
+    let Some((x, y)) = view_xy_raw(ev) else {
+        return;
+    };
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let n = plot.cs.len();
+    if n == 0 {
+        return;
+    }
+    let (axis, sx, sy, offset, count, plo, phi) = PAN.with(|p| {
+        let p = p.borrow();
+        (p.axis, p.sx, p.sy, p.offset, p.count, p.plo, p.phi)
+    });
+    if axis == PanAxis::None {
+        return;
+    }
+    let view = if axis == PanAxis::X {
+        // time zoom anchored at the right edge: barSpacing scales with the
+        // distance from it, so count scales inversely (t / i)
+        let pw = W - ML - MR;
+        let t = ((W - MR) - x).clamp(0.0, pw);
+        let i = ((W - MR) - sx).clamp(0.0, pw);
+        let new_count = if i > 1e-6 {
+            (count * i / t.max(1e-6)).clamp(MIN_BARS.min(n as f64), n as f64)
+        } else {
+            count
+        };
+        View {
+            offset: (offset + count) - new_count, // right edge stays
+            count: new_count,
+            plo,
+            phi,
+        }
+    } else {
+        // price zoom around the centre: the ratio of the grab point to the
+        // cursor (both measured from the bottom, 20% padding) scales the
+        // half-range — drag down shrinks, up expands
+        let h = (chart_h() - MT - MB) * VOL_FRAC;
+        let grab = h - (sy - MT);
+        let cur = (h - (y - MT)).max(0.0);
+        let pad = 0.2 * (h - 1.0);
+        let t = ((grab + pad) / (cur + pad)).max(0.1);
+        let centre = (plo + phi) / 2.0;
+        let half = (phi - plo) / 2.0 / t;
+        View {
+            offset,
+            count,
+            plo: centre - half,
+            phi: centre + half,
+        }
+    };
+    if axis == PanAxis::Y {
+        PRICE_AUTO.with(|a| a.set(false));
+    }
+    let view = apply_auto_price(&plot.cs, clamp_view(&view, n));
+    set_view(view);
+    repaint();
+}
+
+/// Window mouseup: end the pan.
+fn pan_up(_ev: &JsValue) {
+    PAN.with(|p| p.borrow_mut().axis = PanAxis::None);
+}
+
+/// Wheel over the chart. Vertical delta zooms the time axis: the right
+/// edge stays by default, holding Ctrl/Cmd pins the candle under the
+/// cursor. Horizontal delta (trackpad two-finger) pans time. The price
+/// window re-fits to the visible candles while auto-scale is on.
+fn on_wheel(ev: &JsValue) {
+    let _ = js::call(ev, "preventDefault", &[]);
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let n = plot.cs.len();
+    if n == 0 {
+        return;
+    }
+    let mut v = current_view(&plot.cs);
+    let dy = js::get_num(ev, "deltaY");
+    let dx = js::get_num(ev, "deltaX");
+    if dy != 0.0 {
+        let step = view_step(&v);
+        // deltaY is ~±100 per mouse notch; the exponent keeps the zoom
+        // smooth across mouse / trackpad deltas
+        let factor = 1.12_f64.powf((dy / 100.0).clamp(-4.0, 4.0));
+        let count = (v.count * factor).clamp(MIN_BARS.min(n as f64), n as f64);
+        let offset = if js::get_bool(ev, "ctrlKey") {
+            // anchor on the cursor: the candle under it stays put
+            let Some((x, _)) = view_xy_raw(ev) else {
+                return;
+            };
+            let ci = v.offset + (x - ML) / step - 0.5;
+            let step2 = (W - ML - MR) / count.max(1.0);
+            ci - (x - ML) / step2 + 0.5
+        } else {
+            // right edge stays: the rightmost visible candle keeps its place
+            v.offset + v.count - count
+        };
+        v.offset = offset;
+        v.count = count;
+    }
+    if dx != 0.0 {
+        // trackpad two-finger horizontal scroll pans time
+        v.offset -= dx * 0.1;
+    }
+    let v = apply_auto_price(&plot.cs, clamp_view(&v, n));
+    set_view(v);
+    repaint();
+}
+
 /// Reposition every range node from the current state: the rectangle,
 /// the axis highlights between its two points, the axis start/end
 /// values, and the tooltip above the rectangle. Runs on every mousemove
@@ -648,12 +951,14 @@ fn draw_range() {
         return;
     };
     let n = plot.cs.len();
-    if n == 0 || !(plot.hi > plot.lo) {
+    let view = current_view(&plot.cs);
+    if n == 0 || !(view.phi > view.plo) {
         return;
     }
 
-    let ph = H - MT - MB;
-    let price_of = |yy: f64| plot.hi - (yy - MT) / ph * (plot.hi - plot.lo);
+    let ph_price = (H - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    let price_of = |yy: f64| view.phi - (yy - MT) / ph_price * span;
 
     let p0 = price_of(y0);
     let p1 = price_of(y1);
@@ -668,11 +973,11 @@ fn draw_range() {
     // the candles the x span touches — a slot the rect clips at either
     // edge still counts in full (round-up at both ends), so the counts
     // agree with the selection's visual reach and the axis chips
-    let step = (W - ML - MR) / n as f64;
+    let step = view_step(&view);
     let (bars, days, vol_m) = {
-        let i0 = (((rx - ML) / step).floor() as i64).clamp(0, n as i64 - 1);
-        let i1 =
-            (((rx + rw - ML - 1e-9) / step).floor() as i64).clamp(0, n as i64 - 1);
+        let i0 = ((view.offset + (rx - ML) / step).floor() as i64).clamp(0, n as i64 - 1);
+        let i1 = ((view.offset + (rx + rw - ML - 1e-9) / step).floor() as i64)
+            .clamp(0, n as i64 - 1);
         if i1 < i0 {
             (0, 0, 0.0)
         } else {
@@ -711,7 +1016,7 @@ fn draw_range() {
     // start/end values on each axis, each on a solid rounded chip like
     // the crosshair's line labels
     let date_at = |x: f64| -> String {
-        let fi = ((x - ML - step / 2.0) / step).clamp(0.0, (n - 1) as f64);
+        let fi = (view.offset + (x - ML - step / 2.0) / step).clamp(0.0, (n - 1) as f64);
         let i = fi.floor() as usize;
         let j = (i + 1).min(n - 1);
         let t = plot.cs[i].t as f64
@@ -804,23 +1109,32 @@ use wasm_bindgen::JsValue;
 
 /// The whole chart as one SVG string: candles, grid, price scale on the
 /// right, date labels along the bottom, dashed line at the last close.
-fn build_svg(cs: &[Candle]) -> String {
+/// Painted against `view` — the visible candle window and price window —
+/// so zoom/pan is just a repaint with a new view.
+fn build_svg(cs: &[Candle], view: View) -> String {
     CHART_H.with(|c| c.set(panel_h()));
     let H = chart_h();
     let n = cs.len();
-    let (lo, hi) = range(cs);
 
     let pw = W - ML - MR;
     let ph = H - MT - MB;
     // the price scale owns the top of the plot; the bottom band is volume
     let ph_price = ph * VOL_FRAC;
-    let step = pw / n as f64;
+    let step = view_step(&view);
     let bw = (step * 0.62).max(1.5);
-    let y = |p: f64| MT + (hi - p) / (hi - lo) * ph_price;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    let y = |p: f64| MT + (view.phi - p) / span * ph_price;
+    let x_of = |i: f64| ML + step * (i - view.offset) + step / 2.0;
 
-    let mut s = String::with_capacity(2048 + n * 170);
+    // visible candle window [i0, i1); edge candles that overhang the
+    // margins are clipped by the plot clipPath below
+    let i0 = (view.offset.floor().clamp(0.0, n as f64)) as usize;
+    let i1 = ((view.offset + view.count).ceil().clamp(0.0, n as f64)) as usize;
+
+    let mut s = String::with_capacity(2048 + (i1 - i0) * 170);
     s.push_str(&format!(
-        "<svg class=\"cc\" viewBox=\"0 0 {W} {H}\" preserveAspectRatio=\"xMidYMid meet\" role=\"img\" aria-label=\"daily candles\">"
+        "<svg class=\"cc\" viewBox=\"0 0 {W} {H}\" preserveAspectRatio=\"xMidYMid meet\" role=\"img\" aria-label=\"daily candles\">\
+         <defs><clipPath id=\"cc-plot\"><rect x=\"{ML}\" y=\"{MT}\" width=\"{pw:.1}\" height=\"{ph:.1}\"/></clipPath></defs>"
     ));
 
     // range tool (shift+drag): the axis highlights sit under everything
@@ -836,9 +1150,9 @@ fn build_svg(cs: &[Candle]) -> String {
         wb = MR
     ));
 
-    // horizontal grid + price labels
+    // horizontal grid + price labels (5 divisions of the visible window)
     for i in 0..=4 {
-        let p = lo + (hi - lo) * i as f64 / 4.0;
+        let p = view.plo + (view.phi - view.plo) * i as f64 / 4.0;
         let yy = y(p);
         s.push_str(&format!(
             "<line class=\"cc-grid\" x1=\"{ML}\" y1=\"{yy:.1}\" x2=\"{xr:.1}\" y2=\"{yy:.1}\"/>",
@@ -852,31 +1166,38 @@ fn build_svg(cs: &[Candle]) -> String {
         ));
     }
 
-    // candles: wick line + body rect, green up / red down
-    for (i, c) in cs.iter().enumerate() {
-        let x = ML + step * (i as f64) + step / 2.0;
+    // candles: wick line + body rect, green up / red down. The last
+    // candle carries a -last marker so tick_last finds it even when the
+    // view has moved off it.
+    s.push_str("<g clip-path=\"url(#cc-plot)\">");
+    for i in i0..i1 {
+        let c = &cs[i];
+        let x = x_of(i as f64);
         let cls = if c.c >= c.o { "cc-up" } else { "cc-dn" };
+        let lastw = if i == n - 1 { " cc-w-last" } else { "" };
+        let lastb = if i == n - 1 { " cc-b-last" } else { "" };
         let yo = y(c.o);
         let yc = y(c.c);
         let top = yo.min(yc);
         let hgt = (yo - yc).abs().max(1.0);
         s.push_str(&format!(
-            "<line class=\"cc-w {cls}\" x1=\"{x:.1}\" y1=\"{yh:.1}\" x2=\"{x:.1}\" y2=\"{yl:.1}\"/>",
+            "<line class=\"cc-w {cls}{lastw}\" x1=\"{x:.1}\" y1=\"{yh:.1}\" x2=\"{x:.1}\" y2=\"{yl:.1}\"/>",
             yh = y(c.h),
             yl = y(c.l)
         ));
         s.push_str(&format!(
-            "<rect class=\"cc-b {cls}\" x=\"{xw:.1}\" y=\"{ty:.1}\" width=\"{w:.1}\" height=\"{h:.1}\"/>",
+            "<rect class=\"cc-b {cls}{lastb}\" x=\"{xw:.1}\" y=\"{ty:.1}\" width=\"{w:.1}\" height=\"{h:.1}\"/>",
             xw = x - bw / 2.0,
             ty = top,
             w = bw,
             h = hgt
         ));
     }
+    s.push_str("</g>");
 
     // last close: dotted line plus its exact value in an axis chip, the
     // same treatment the crosshair gives its lines
-    let yl = y(cs[n - 1].c);
+    let yl = y(cs[n - 1].c).clamp(MT, MT + ph_price);
     s.push_str(&format!(
         "<line class=\"cc-last\" x1=\"{ML}\" y1=\"{yl:.1}\" x2=\"{xr:.1}\" y2=\"{yl:.1}\"/>\
          <rect class=\"cc-last-bg\" x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{bw:.1}\" height=\"16\" rx=\"3\"/>\
@@ -894,13 +1215,16 @@ fn build_svg(cs: &[Candle]) -> String {
     // outline, just the translucent fill (fill/stroke colors set live)
     s.push_str("<rect class=\"cc-range-rect\" style=\"display:none\"/>");
 
-    // volume bars along the bottom band, tinted by the candle's direction
+    // volume bars along the bottom band, tinted by the candle's direction,
+    // scaled to the visible window's max
     let vol_top = MT + ph_price + 3.0;
     let vol_h = (H - MB) - vol_top;
-    let vmax = cs.iter().map(|c| c.v).fold(0.0, f64::max);
+    let vmax = cs[i0..i1].iter().map(|c| c.v).fold(0.0, f64::max);
     if vmax > 0.0 {
-        for (i, c) in cs.iter().enumerate() {
-            let x = ML + step * (i as f64) + step / 2.0;
+        s.push_str("<g clip-path=\"url(#cc-plot)\">");
+        for i in i0..i1 {
+            let c = &cs[i];
+            let x = x_of(i as f64);
             let bh = (c.v / vmax * vol_h).max(1.0);
             let cls = if c.c >= c.o { "cc-up" } else { "cc-dn" };
             s.push_str(&format!(
@@ -911,12 +1235,14 @@ fn build_svg(cs: &[Candle]) -> String {
                 bh
             ));
         }
+        s.push_str("</g>");
     }
 
-    // date labels, ~6 across
-    let every = (n / 6).max(1);
-    for i in (0..n).step_by(every) {
-        let x = ML + step * (i as f64) + step / 2.0;
+    // date labels, ~6 across the visible window
+    let vis = (i1 - i0).max(1);
+    let every = (vis / 6).max(1);
+    for i in (i0..i1).step_by(every) {
+        let x = x_of(i as f64);
         s.push_str(&format!(
             "<text class=\"cc-lbl\" x=\"{x:.1}\" y=\"{yb:.1}\" text-anchor=\"middle\">{lab}</text>",
             yb = H - 10.0,
@@ -1074,6 +1400,18 @@ fn bind_crosshair() {
         "addEventListener",
         &[JsValue::from_str("mousedown"), md],
     );
+    // wheel: zoom the time axis (Ctrl anchors on the cursor). The svg is
+    // not window/document/body, so its wheel listener is non-passive and
+    // preventDefault stops the page scrolling while zooming.
+    let wh = js::fn1(|ev: JsValue| {
+        on_wheel(&ev);
+        JsValue::UNDEFINED
+    });
+    let _ = js::call(
+        &svg,
+        "addEventListener",
+        &[JsValue::from_str("wheel"), wh],
+    );
     wire_range();
     // re-assert the column sort on row re-renders (see sse::watch_rows)
     crate::sse::watch_rows();
@@ -1081,23 +1419,35 @@ fn bind_crosshair() {
     watch_panel();
 }
 
+/// Redraw the cached candles at the current view (zoom / pan / reset) —
+/// no refetch — and re-arm the listeners. The range tool's rectangle,
+/// if any, is repositioned against the new view.
+fn repaint() {
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let view = current_view(&plot.cs);
+    set_html(&build_svg(&plot.cs, view));
+    bind_crosshair();
+    if RANGE.with(|r| r.borrow().state != RState::Idle) {
+        draw_range();
+    }
+}
+
 /// Rebuild the svg in place when the panel's aspect changes (window
 /// resize, split drag): a stale viewBox aspect letterboxes again. The
-/// cached candles are redrawn — no refetch — and the listeners re-arm.
+/// cached candles are redrawn at the current view — no refetch — and the
+/// listeners re-arm.
 fn refit() {
     let h = panel_h();
     if (h - chart_h()).abs() < 4.0 {
         return;
     }
-    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+    if !PLOT.with(|p| p.borrow().is_some()) {
         return;
-    };
-    CHART_H.with(|c| c.set(h));
-    set_html(&build_svg(&plot.cs));
-    bind_crosshair();
-    if RANGE.with(|r| r.borrow().state != RState::Idle) {
-        draw_range();
     }
+    CHART_H.with(|c| c.set(h));
+    repaint();
 }
 
 /// Watch the panel's size once per boot; the callback refits the chart.
@@ -1129,8 +1479,11 @@ fn watch_panel() {
 /// the horizontal one tracks the exact y; both axis labels follow.
 fn on_move(ev: &JsValue) {
     let H = chart_h();
-    // the range tool owns the cursor while a measurement is being drawn
+    // the range tool / an axis pan own the cursor while they're active
     if RANGE.with(|r| matches!(r.borrow().state, RState::Drag | RState::Armed)) {
+        return;
+    }
+    if PAN.with(|p| p.borrow().axis != PanAxis::None) {
         return;
     }
     let Some(svg) = js::query("[data-chart] svg") else {
@@ -1163,13 +1516,15 @@ fn on_move(ev: &JsValue) {
     }
 
     let n = plot.cs.len();
-    let step = (W - ML - MR) / n as f64;
-    let i = ((x - ML - step / 2.0) / step)
+    let view = current_view(&plot.cs);
+    let step = view_step(&view);
+    let i = (view.offset + (x - ML) / step - 0.5)
         .round()
         .clamp(0.0, n as f64 - 1.0) as usize;
-    let cx = ML + step * i as f64 + step / 2.0;
-    let ph = H - MT - MB;
-    let price = plot.hi - (y - MT) / (ph * VOL_FRAC) * (plot.hi - plot.lo);
+    let cx = ML + step * (i as f64 - view.offset) + step / 2.0;
+    let ph_price = (H - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    let price = view.phi - (y - MT) / ph_price * span;
 
     js::set_attr(&cross.group, "style", "display:block");
     js::set_attr(&cross.h, "x1", &num(ML));
