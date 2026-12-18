@@ -120,6 +120,11 @@ fn route_methods(d: &mut Def) {
         crate::chart::set_period(&key);
         JsValue::UNDEFINED
     });
+    // line tool: toggle click-to-draw on the chart
+    d.method("toggleLineTool", |_this, _args| {
+        crate::chart::toggle_line_tool();
+        JsValue::UNDEFINED
+    });
 }
 
 fn topbar() -> Node {
@@ -194,6 +199,17 @@ fn chart_card() -> Node {
                         })
                         .collect(),
                 ),
+                // line tool: toggles click-to-draw on the chart
+                m("button")
+                    .class(if crate::chart::line_tool_on() {
+                        "line-tool-btn on"
+                    } else {
+                        "line-tool-btn"
+                    })
+                    .attr("type", "button")
+                    .attr("title", "line tool")
+                    .kids(vec![m("i").class("ph ph-line-segment")])
+                    .on("click", "toggleLineTool()"),
             ]),
             m("div").class("chart").attr("data-chart", "").child(lit("")),
         ])

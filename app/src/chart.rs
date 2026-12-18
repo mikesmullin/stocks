@@ -284,6 +284,8 @@ pub fn load(sym: &str) {
     // a symbol swap wipes the chart's DOM — the range tool's nodes go
     // with it, so its state is dropped here too
     reset_range();
+    LINES.with(|l| l.borrow_mut().clear());
+    DRAFT.with(|d| d.borrow_mut().clear());
     if sym.is_empty() {
         WANTED.with(|w| w.borrow_mut().clear());
         set_title("—");
@@ -328,6 +330,7 @@ pub fn load(sym: &str) {
             });
         }
         let demo = js::flag(&v, "demo", false);
+        load_lines(sym);
         let view = reset_view(&cs);
         let svg = build_svg(&cs, view);
         let html = if demo {
@@ -572,6 +575,285 @@ thread_local! {
     static PAN: std::cell::RefCell<Pan> = std::cell::RefCell::new(Pan::default());
 }
 
+/// A user-drawn line: its points as (unix seconds, price).
+#[derive(Clone)]
+struct Line {
+    id: i64,
+    pts: Vec<(f64, f64)>,
+}
+
+thread_local! {
+    /// User-drawn lines for the charted symbol, loaded from /api/lines.
+    static LINES: std::cell::RefCell<Vec<Line>> = std::cell::RefCell::new(Vec::new());
+    /// Whether the line tool is active.
+    static LINE_TOOL: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// In-progress line points (t, price) — a single segment: the anchor.
+    static DRAFT: std::cell::RefCell<Vec<(f64, f64)>> = std::cell::RefCell::new(Vec::new());
+    /// Last cursor position (viewBox), for the draft preview.
+    static CURSOR: std::cell::Cell<(f64, f64)> = std::cell::Cell::new((0.0, 0.0));
+    /// Whether Shift is held — snaps the draft segment to 45° from the anchor.
+    static SHIFT: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// The selected line's id (0 = none); DEL removes it.
+    static SELECTED: std::cell::Cell<i64> = std::cell::Cell::new(0);
+    /// The (line id, point index) whose handle is being dragged (-1 = none).
+    static DRAG_HANDLE: std::cell::Cell<(i64, usize)> = std::cell::Cell::new((-1, 0));
+}
+
+/// Whether the line tool is on (the toolbar button mirrors it).
+pub fn line_tool_on() -> bool {
+    LINE_TOOL.with(|t| t.get())
+}
+
+/// Cursor over the chart: the default arrow over a selected line's handle,
+/// a finger over a line, the crosshair everywhere else.
+fn set_chart_cursor(x: f64, y: f64) {
+    let Some(el) = js::query("[data-chart]") else {
+        return;
+    };
+    let cur = if handle_hit(x, y).is_some() {
+        "default"
+    } else if line_hit(x, y).is_some() {
+        "pointer"
+    } else {
+        "crosshair"
+    };
+    let style = js::get(&el, "style");
+    js::set_str(&style, "cursor", cur);
+}
+
+/// Snap (x, y) to the nearest 45° ray from the anchor (t0, p0), keeping the
+/// cursor's distance from the anchor — the Shift-key straight-line aid.
+fn snap_45(
+    cs: &[Candle],
+    view: &View,
+    step: f64,
+    ph_price: f64,
+    span: f64,
+    t0: f64,
+    p0: f64,
+    x: f64,
+    y: f64,
+) -> (f64, f64) {
+    let ax = ML + step * (time_to_index(cs, t0) - view.offset) + step / 2.0;
+    let ay = MT + (view.phi - p0) / span * ph_price;
+    let dx = x - ax;
+    let dy = y - ay;
+    let len = (dx * dx + dy * dy).sqrt();
+    let eighth = std::f64::consts::PI / 4.0;
+    let ang = (dy.atan2(dx) / eighth).round() * eighth;
+    (ax + len * ang.cos(), ay + len * ang.sin())
+}
+
+/// Fractional candle index for a timestamp: interpolate between the
+/// surrounding bars, extrapolate by the local slope outside the range.
+fn time_to_index(cs: &[Candle], t: f64) -> f64 {
+    let n = cs.len();
+    if n < 2 {
+        return 0.0;
+    }
+    if t <= cs[0].t as f64 {
+        let slope = (cs[1].t - cs[0].t) as f64;
+        return (t - cs[0].t as f64) / slope;
+    }
+    if t >= cs[n - 1].t as f64 {
+        let slope = (cs[n - 1].t - cs[n - 2].t) as f64;
+        return (n - 2) as f64 + (t - cs[n - 2].t as f64) / slope;
+    }
+    let mut i = 0;
+    while i + 1 < n && (cs[i + 1].t as f64) < t {
+        i += 1;
+    }
+    let t0 = cs[i].t as f64;
+    let t1 = cs[i + 1].t as f64;
+    let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+    i as f64 + f
+}
+
+/// Timestamp at a fractional candle index: interpolate between the
+/// surrounding bars, extrapolate by the local slope outside the range so
+/// a point can be placed into the future.
+fn index_to_time(cs: &[Candle], idx: f64) -> f64 {
+    let n = cs.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return cs[0].t as f64;
+    }
+    if idx <= 0.0 {
+        let slope = (cs[1].t - cs[0].t) as f64;
+        return cs[0].t as f64 + idx * slope;
+    }
+    if idx >= (n - 1) as f64 {
+        let slope = (cs[n - 1].t - cs[n - 2].t) as f64;
+        return cs[n - 1].t as f64 + (idx - (n - 1) as f64) * slope;
+    }
+    let i = idx.floor() as usize;
+    let f = idx - idx.floor();
+    cs[i].t as f64 + (cs[i + 1].t as f64 - cs[i].t as f64) * f
+}
+
+/// Toggle the line tool; repaint the button and drop any draft.
+pub fn toggle_line_tool() {
+    let on = !LINE_TOOL.with(|t| t.get());
+    LINE_TOOL.with(|t| t.set(on));
+    if let Some(btn) = js::query(".line-tool-btn") {
+        js::set_attr(
+            &btn,
+            "class",
+            if on { "line-tool-btn on" } else { "line-tool-btn" },
+        );
+    }
+    if !on {
+        DRAFT.with(|d| d.borrow_mut().clear());
+    }
+    update_line_preview();
+}
+
+/// Drop a line point at the cursor's (t, price).
+fn add_line_point(x: f64, y: f64) {
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    if plot.cs.is_empty() {
+        return;
+    }
+    let view = current_view(&plot.cs);
+    let step = view_step(&view);
+    let ph_price = (chart_h() - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    // with Shift held, snap the point to the nearest 45° ray from the anchor
+    // so the committed segment matches the preview
+    let (x, y) = if SHIFT.with(|s| s.get()) {
+        match DRAFT.with(|d| d.borrow().first().copied()) {
+            Some((t0, p0)) => snap_45(&plot.cs, &view, step, ph_price, span, t0, p0, x, y),
+            None => (x, y),
+        }
+    } else {
+        (x, y)
+    };
+    let idx = view.offset + (x - ML) / step - 0.5;
+    let t = index_to_time(&plot.cs, idx);
+    let price = view.phi - (y - MT) / ph_price * span;
+    DRAFT.with(|d| d.borrow_mut().push((t, price)));
+    update_line_preview();
+}
+
+/// Finish the draft: commit it (>=2 points) to the symbol's lines and save.
+fn finish_line() {
+    let draft = DRAFT.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    if draft.len() < 2 {
+        update_line_preview();
+        return;
+    }
+    // a committed line ends the drawing session: the tool deactivates, so
+    // the next line needs the button or the `l` hotkey again
+    LINE_TOOL.with(|t| t.set(false));
+    if let Some(btn) = js::query(".line-tool-btn") {
+        js::set_attr(&btn, "class", "line-tool-btn");
+    }
+    let id = LINES.with(|l| l.borrow().iter().map(|ln| ln.id).max().unwrap_or(0) + 1);
+    LINES.with(|l| l.borrow_mut().push(Line { id, pts: draft }));
+    persist_lines();
+    repaint();
+    update_line_preview();
+}
+
+/// Reposition the draft preview polyline from DRAFT + the last cursor.
+fn update_line_preview() {
+    let Some(svg) = js::query("[data-chart] svg") else {
+        return;
+    };
+    let Some(el) = js::query_within(&svg, ".cc-line-draft") else {
+        return;
+    };
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    if plot.cs.is_empty() {
+        return;
+    }
+    let view = current_view(&plot.cs);
+    let step = view_step(&view);
+    let ph_price = (chart_h() - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    let mut pts = DRAFT.with(|d| d.borrow().clone());
+    if LINE_TOOL.with(|t| t.get()) && !pts.is_empty() {
+        let (cx, cy) = CURSOR.with(|c| c.get());
+        // with Shift held, the live end snaps to the nearest 45° ray
+        let (ex, ey) = if SHIFT.with(|s| s.get()) {
+            let (t0, p0) = pts[0];
+            snap_45(&plot.cs, &view, step, ph_price, span, t0, p0, cx, cy)
+        } else {
+            (cx, cy)
+        };
+        pts.push((
+            index_to_time(&plot.cs, view.offset + (ex - ML) / step - 0.5),
+            view.phi - (ey - MT) / ph_price * span,
+        ));
+    }
+    let s = pts
+        .iter()
+        .map(|(t, p)| {
+            format!(
+                "{:.1},{:.1}",
+                ML + step * (time_to_index(&plot.cs, *t) - view.offset) + step / 2.0,
+                MT + (view.phi - *p) / span * ph_price
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    js::set_attr(&el, "points", &s);
+}
+
+/// Load the symbol's lines from localStorage.
+fn load_lines(sym: &str) {
+    let mut out = Vec::new();
+    if let Some(text) = crate::store::ls_get_key(&format!("stock.lines.{sym}")) {
+        let json = js::get(&js::global(), "JSON");
+        let v = js::call(&json, "parse", &[JsValue::from_str(&text)]);
+        if let Some(arr) = v.dyn_ref::<js_sys::Array>() {
+            for i in 0..arr.length() {
+                let e = arr.get(i);
+                let id = js::get_num(&e, "id") as i64;
+                let pv = js::get(&e, "points");
+                let mut pts = Vec::new();
+                if let Some(pa) = pv.dyn_ref::<js_sys::Array>() {
+                    for j in 0..pa.length() {
+                        let p = pa.get(j);
+                        pts.push((js::get_num(&p, "t"), js::get_num(&p, "price")));
+                    }
+                }
+                out.push(Line { id, pts });
+            }
+        }
+    }
+    LINES.with(|l| *l.borrow_mut() = out);
+}
+fn persist_lines() {
+    let sym = title_sym();
+    if sym.is_empty() {
+        return;
+    }
+    let lines = LINES.with(|l| l.borrow().clone());
+    let mut s = String::from("[");
+    for (i, ln) in lines.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("{{\"id\":{},\"points\":[", ln.id));
+        for (j, (t, p)) in ln.pts.iter().enumerate() {
+            if j > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!("{{\"t\":{},\"price\":{}}}", t, p));
+        }
+        s.push_str("]}");
+    }
+    s.push(']');
+    crate::store::ls_set_key(&format!("stock.lines.{sym}"), &s);
+}
+
 /// Increase is blue, decrease red (anchor below the settled point is an
 /// increase); the axis highlight is always blue.
 const R_BLUE: &str = "#5b9dff";
@@ -603,7 +885,9 @@ fn wire_range() {
     RANGE_WIRED.with(|w| w.set(true));
 
     let mv = js::fn1(|ev: JsValue| {
-        if PAN.with(|p| p.borrow().axis != PanAxis::None) {
+        if DRAG_HANDLE.with(|d| d.get().0 >= 0) {
+            handle_move(&ev);
+        } else if PAN.with(|p| p.borrow().axis != PanAxis::None) {
             pan_move(&ev);
         } else {
             range_move(&ev);
@@ -611,7 +895,9 @@ fn wire_range() {
         JsValue::UNDEFINED
     });
     let up = js::fn1(|ev: JsValue| {
-        if PAN.with(|p| p.borrow().axis != PanAxis::None) {
+        if DRAG_HANDLE.with(|d| d.get().0 >= 0) {
+            handle_up();
+        } else if PAN.with(|p| p.borrow().axis != PanAxis::None) {
             pan_up(&ev);
         } else {
             range_up(&ev);
@@ -696,6 +982,26 @@ fn range_up(ev: &JsValue) {
 /// a held drag or an armed rectangle.
 fn range_key(ev: &JsValue) {
     let key = js::get_str(ev, "key");
+    // hotkeys are inert while typing in a field
+    let tag = js::get_str(&js::get(ev, "target"), "tagName");
+    if tag == "INPUT" || tag == "TEXTAREA" {
+        return;
+    }
+    if key == "l" || key == "L" {
+        toggle_line_tool();
+        return;
+    }
+    if key == "Delete" && SELECTED.with(|s| s.get()) != 0 {
+        let id = SELECTED.with(|s| s.get());
+        SELECTED.with(|s| s.set(0));
+        delete_line(id);
+        return;
+    }
+    if LINE_TOOL.with(|t| t.get()) && key == "Escape" {
+        DRAFT.with(|d| d.borrow_mut().clear());
+        update_line_preview();
+        return;
+    }
     if js::get_bool(ev, "altKey") && (key == "r" || key == "R") {
         let _ = js::call(ev, "preventDefault", &[]);
         if let Some(plot) = PLOT.with(|p| p.borrow().clone()) {
@@ -761,13 +1067,37 @@ fn on_down(ev: &JsValue) {
             start_pan(PanAxis::Y, x, y, ev);
             return;
         }
+        if LINE_TOOL.with(|t| t.get()) {
+            // line tool: first click sets the anchor, second commits the
+            // single segment (shift does not start a rect while armed)
+            let _ = js::call(ev, "preventDefault", &[]);
+            SHIFT.with(|s| s.set(js::get_bool(ev, "shiftKey")));
+            let len = DRAFT.with(|d| d.borrow().len());
+            add_line_point(x, y);
+            if len >= 1 {
+                finish_line();
+            }
+            return;
+        }
         if !js::get_bool(ev, "shiftKey") {
+            // a selected line's handle under the cursor: drag the point
+            if let Some((id, idx)) = handle_hit(x, y) {
+                let _ = js::call(ev, "preventDefault", &[]);
+                DRAG_HANDLE.with(|d| d.set((id, idx)));
+                on_leave();
+                wire_range();
+                return;
+            }
             // plain LMB in the plot: a candidate pan; a click with no
             // movement settles/clears the range tool on mouseup
             start_pan(PanAxis::Body, x, y, ev);
             return;
         }
-        // shift+LMB: range measurement
+        // shift+LMB: range measurement; drop any line selection first
+        if SELECTED.with(|s| s.get()) != 0 {
+            SELECTED.with(|s| s.set(0));
+            repaint();
+        }
         let _ = js::call(ev, "preventDefault", &[]);
         on_leave(); // the crosshair yields to the range tool
         RANGE.with(|r| {
@@ -902,27 +1232,171 @@ fn pan_move(ev: &JsValue) {
 /// Window mouseup: end the pan. A Body press that never moved was a
 /// click — settle an armed rectangle or clear a settled one.
 fn pan_up(_ev: &JsValue) {
-    let (axis, panned) = PAN.with(|p| {
+    let (axis, panned, sx, sy) = PAN.with(|p| {
         let p = p.borrow();
-        (p.axis, p.panned)
+        (p.axis, p.panned, p.sx, p.sy)
     });
     PAN.with(|p| p.borrow_mut().axis = PanAxis::None);
     if axis == PanAxis::Body && !panned {
-        let settled = RANGE.with(|r| {
-            let mut r = r.borrow_mut();
-            if r.state == RState::Armed {
-                r.state = RState::Set;
-                true
+        // while the rect tool is up, a click settles/clears it and never
+        // selects a line; only an idle chart selects
+        if RANGE.with(|r| r.borrow().state != RState::Idle) {
+            let settled = RANGE.with(|r| {
+                let mut r = r.borrow_mut();
+                if r.state == RState::Armed {
+                    r.state = RState::Set;
+                    true
+                } else {
+                    false
+                }
+            });
+            if settled {
+                draw_range();
             } else {
-                false
+                reset_range();
             }
-        });
-        if settled {
-            draw_range();
-        } else if RANGE.with(|r| r.borrow().state != RState::Idle) {
-            reset_range();
+        } else {
+            let hit = line_hit(sx, sy);
+            let prev = SELECTED.with(|s| s.get());
+            SELECTED.with(|s| s.set(hit.unwrap_or(0)));
+            if hit.is_some() || prev != 0 {
+                repaint();
+            }
         }
     }
+}
+
+/// The id of the line whose segment passes within a few px of (x, y).
+fn line_hit(x: f64, y: f64) -> Option<i64> {
+    let plot = PLOT.with(|p| p.borrow().clone())?;
+    if plot.cs.is_empty() {
+        return None;
+    }
+    let view = current_view(&plot.cs);
+    let step = view_step(&view);
+    let ph_price = (chart_h() - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    let px = |t: f64| ML + step * (time_to_index(&plot.cs, t) - view.offset) + step / 2.0;
+    let py = |p: f64| MT + (view.phi - p) / span * ph_price;
+    let lines = LINES.with(|l| l.borrow().clone());
+    for ln in &lines {
+        for w in ln.pts.windows(2) {
+            if seg_dist(x, y, px(w[0].0), py(w[0].1), px(w[1].0), py(w[1].1)) < 6.0 {
+                return Some(ln.id);
+            }
+        }
+    }
+    None
+}
+
+/// Distance from (px,py) to the segment (x1,y1)-(x2,y2).
+fn seg_dist(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-9 {
+        return ((px - x1).powi(2) + (py - y1).powi(2)).sqrt();
+    }
+    let t = (((px - x1) * dx + (py - y1) * dy) / len2).clamp(0.0, 1.0);
+    let cx = x1 + t * dx;
+    let cy = y1 + t * dy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+/// Remove a line from the chart and the server.
+fn delete_line(id: i64) {
+    LINES.with(|l| l.borrow_mut().retain(|ln| ln.id != id));
+    persist_lines();
+    repaint();
+}
+
+/// The (line id, point index) of the selected line's handle under (x, y).
+fn handle_hit(x: f64, y: f64) -> Option<(i64, usize)> {
+    let sel = SELECTED.with(|s| s.get());
+    if sel == 0 {
+        return None;
+    }
+    let plot = PLOT.with(|p| p.borrow().clone())?;
+    if plot.cs.is_empty() {
+        return None;
+    }
+    let view = current_view(&plot.cs);
+    let step = view_step(&view);
+    let ph_price = (chart_h() - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    let px = |t: f64| ML + step * (time_to_index(&plot.cs, t) - view.offset) + step / 2.0;
+    let py = |p: f64| MT + (view.phi - p) / span * ph_price;
+    let lines = LINES.with(|l| l.borrow().clone());
+    let ln = lines.iter().find(|l| l.id == sel)?;
+    for (i, (t, p)) in ln.pts.iter().enumerate() {
+        let dx = x - px(*t);
+        let dy = y - py(*p);
+        if (dx * dx + dy * dy).sqrt() < 6.0 {
+            return Some((sel, i));
+        }
+    }
+    None
+}
+
+/// Window mousemove while dragging a handle: move that point to the cursor.
+fn handle_move(ev: &JsValue) {
+    let Some((x, y)) = view_xy_raw(ev) else {
+        return;
+    };
+    let (id, idx) = DRAG_HANDLE.with(|d| d.get());
+    if id < 0 {
+        return;
+    }
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    if plot.cs.is_empty() {
+        return;
+    }
+    let view = current_view(&plot.cs);
+    let step = view_step(&view);
+    let ph_price = (chart_h() - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    // with Shift held, snap the dragged handle to 45° from the segment's
+    // other point (the fixed end)
+    let (x, y) = if js::get_bool(ev, "shiftKey") {
+        let anchor = LINES.with(|l| {
+            l.borrow()
+                .iter()
+                .find(|ln| ln.id == id)
+                .and_then(|ln| ln.pts.get(if idx == 0 { 1 } else { 0 }).copied())
+        });
+        match anchor {
+            Some((t0, p0)) => snap_45(&plot.cs, &view, step, ph_price, span, t0, p0, x, y),
+            None => (x, y),
+        }
+    } else {
+        (x, y)
+    };
+    let t = index_to_time(&plot.cs, view.offset + (x - ML) / step - 0.5);
+    let price = view.phi - (y - MT) / ph_price * span;
+    LINES.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(ln) = l.iter_mut().find(|ln| ln.id == id) {
+            if let Some(pt) = ln.pts.get_mut(idx) {
+                *pt = (t, price);
+            }
+        }
+    });
+    repaint();
+}
+
+/// Window mouseup: end the handle drag and persist the moved point.
+fn handle_up() {
+    let (id, _) = DRAG_HANDLE.with(|d| {
+        let v = d.get();
+        d.set((-1, 0));
+        v
+    });
+    if id < 0 {
+        return;
+    }
+    persist_lines();
 }
 
 /// Wheel over the chart. Vertical delta zooms the time axis: the right
@@ -1232,6 +1706,37 @@ fn build_svg(cs: &[Candle], view: View) -> String {
     }
     s.push_str("</g>");
 
+    // user-drawn lines, re-projected through the current view so they stay
+    // glued to the same bars/prices across zoom / pan / interval
+    let lines = LINES.with(|l| l.borrow().clone());
+    if !lines.is_empty() {
+        s.push_str("<g clip-path=\"url(#cc-plot)\">");
+        for ln in &lines {
+            let pts = ln
+                .pts
+                .iter()
+                .map(|(t, p)| format!("{:.1},{:.1}", x_of(time_to_index(cs, *t)), y(*p)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            s.push_str(&format!("<polyline class=\"cc-line\" points=\"{pts}\"/>"));
+        }
+        // selection handles at each end of the selected line, clipped with
+        // the lines so they never spill over the axes
+        let sel = SELECTED.with(|s| s.get());
+        if sel != 0 {
+            if let Some(ln) = lines.iter().find(|l| l.id == sel) {
+                for (t, p) in &ln.pts {
+                    s.push_str(&format!(
+                        "<circle class=\"cc-line-handle\" cx=\"{:.1}\" cy=\"{:.1}\" r=\"3.5\"/>",
+                        x_of(time_to_index(cs, *t)),
+                        y(*p)
+                    ));
+                }
+            }
+        }
+        s.push_str("</g>");
+    }
+
     // last close: dotted line plus its exact value in an axis chip, the
     // same treatment the crosshair gives its lines
     let yl = y(cs[n - 1].c).clamp(MT, MT + ph_price);
@@ -1302,6 +1807,10 @@ fn build_svg(cs: &[Candle], view: View) -> String {
          </g>",
         yb = H - 13.0
     ));
+
+    // the in-progress line's preview (points set live by the cursor),
+    // clipped like the committed lines
+    s.push_str("<g clip-path=\"url(#cc-plot)\"><polyline class=\"cc-line-draft\" points=\"\"/></g>");
 
     s.push_str(&format!(
         "<text class=\"cc-ohlc\" x=\"{:.1}\" y=\"{:.1}\"></text>\
@@ -1523,6 +2032,9 @@ fn on_move(ev: &JsValue) {
     if PAN.with(|p| p.borrow().axis != PanAxis::None) {
         return;
     }
+    if DRAG_HANDLE.with(|d| d.get().0 >= 0) {
+        return;
+    }
     let Some(svg) = js::query("[data-chart] svg") else {
         return;
     };
@@ -1547,9 +2059,17 @@ fn on_move(ev: &JsValue) {
     let oy = (rh - H * scale) / 2.0;
     let x = (js::get_num(ev, "clientX") - js::get_num(&rect, "left") - ox) / scale;
     let y = (js::get_num(ev, "clientY") - js::get_num(&rect, "top") - oy) / scale;
+    set_chart_cursor(x, y);
+    SHIFT.with(|s| s.set(js::get_bool(ev, "shiftKey")));
     if !(x >= ML && x <= W - MR && y >= MT && y <= H - MB) {
         on_leave();
         return;
+    }
+    if LINE_TOOL.with(|t| t.get()) {
+        // the draft preview tracks the cursor, and the crosshair keeps
+        // following it too (no early return)
+        CURSOR.with(|c| c.set((x, y)));
+        update_line_preview();
     }
 
     let n = plot.cs.len();

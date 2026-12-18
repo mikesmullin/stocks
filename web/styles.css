@@ -598,6 +598,7 @@ ol.news-fns li {
   flex: 1;
   min-height: 0;
   margin-top: 10px;
+  cursor: crosshair;
 }
 
 .chart svg.cc {
@@ -722,6 +723,27 @@ ol.news-fns li {
 
 .cc .cc-b {
   stroke: none;
+}
+
+/* user-drawn lines: solid committed, dashed in-progress */
+.cc .cc-line {
+  fill: none;
+  stroke: #5b9dff;
+  stroke-width: 1.5;
+}
+
+.cc .cc-line-draft {
+  fill: none;
+  stroke: #5b9dff;
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  opacity: 0.8;
+}
+
+.cc .cc-line-handle {
+  fill: #5b9dff;
+  stroke: #0b1220;
+  stroke-width: 1;
 }
 
 .cc .cc-grid {
@@ -965,6 +987,28 @@ ol.news-fns li {
   color: var(--accent-2);
 }
 .period-btn.on {
+  color: var(--accent-2);
+  border-color: #43301f;
+  background: #1c1410;
+}
+
+/* the line-tool toggle, same segmented-control idiom as the periods */
+.line-tool-btn {
+  font: 11px/1 var(--mono);
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 7px;
+  margin-left: 6px;
+  cursor: pointer;
+}
+
+.line-tool-btn:hover {
+  color: var(--accent-2);
+}
+
+.line-tool-btn.on {
   color: var(--accent-2);
   border-color: #43301f;
   background: #1c1410;
