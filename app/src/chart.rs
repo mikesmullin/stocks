@@ -579,6 +579,9 @@ struct Pan {
     phi: f64,
     /// a Body drag that actually moved (vs a click that settles/clears)
     panned: bool,
+    /// the line id a Body press landed on (0 = none): dragging it moves the
+    /// whole segment instead of panning
+    line: i64,
 }
 
 thread_local! {
@@ -607,6 +610,8 @@ thread_local! {
     static SELECTED: std::cell::Cell<i64> = std::cell::Cell::new(0);
     /// The (line id, point index) whose handle is being dragged (-1 = none).
     static DRAG_HANDLE: std::cell::Cell<(i64, usize)> = std::cell::Cell::new((-1, 0));
+    /// The dragged line's points as grabbed, for the whole-line drag.
+    static DRAG_PTS: std::cell::RefCell<Vec<(f64, f64)>> = std::cell::RefCell::new(Vec::new());
 }
 
 /// Whether the line tool is on (the toolbar button mirrors it).
@@ -1135,6 +1140,11 @@ fn start_pan(axis: PanAxis, x: f64, y: f64, ev: &JsValue) {
         return;
     }
     let view = current_view(&plot.cs);
+    let line = if axis == PanAxis::Body {
+        line_hit(x, y).unwrap_or(0)
+    } else {
+        0
+    };
     PAN.with(|p| {
         *p.borrow_mut() = Pan {
             axis,
@@ -1145,8 +1155,16 @@ fn start_pan(axis: PanAxis, x: f64, y: f64, ev: &JsValue) {
             plo: view.plo,
             phi: view.phi,
             panned: false,
+            line,
         }
     });
+    if line > 0 {
+        DRAG_PTS.with(|d| {
+            *d.borrow_mut() = LINES
+                .with(|l| l.borrow().iter().find(|ln| ln.id == line).map(|ln| ln.pts.clone()))
+                .unwrap_or_default();
+        });
+    }
     on_leave(); // the crosshair yields to the pan
     wire_range();
 }
@@ -1167,9 +1185,19 @@ fn pan_move(ev: &JsValue) {
     if n == 0 {
         return;
     }
-    let (axis, sx, sy, offset, count, plo, phi, panned) = PAN.with(|p| {
+    let (axis, sx, sy, offset, count, plo, phi, panned, line) = PAN.with(|p| {
         let p = p.borrow();
-        (p.axis, p.sx, p.sy, p.offset, p.count, p.plo, p.phi, p.panned)
+        (
+            p.axis,
+            p.sx,
+            p.sy,
+            p.offset,
+            p.count,
+            p.plo,
+            p.phi,
+            p.panned,
+            p.line,
+        )
     });
     if axis == PanAxis::None {
         return;
@@ -1198,6 +1226,11 @@ fn pan_move(ev: &JsValue) {
             return; // a click, not a drag — settles/clears on mouseup
         }
         PAN.with(|p| p.borrow_mut().panned = true);
+        if line > 0 {
+            // a press on a line: move the whole segment, don't pan
+            line_drag_move(line, sx, sy, x, y);
+            return;
+        }
         let step = (W - ML - MR) / count.max(1.0);
         let mut v = View {
             offset: offset - dx / step, // drag left reveals newer bars
@@ -1242,9 +1275,9 @@ fn pan_move(ev: &JsValue) {
 /// Window mouseup: end the pan. A Body press that never moved was a
 /// click — settle an armed rectangle or clear a settled one.
 fn pan_up(_ev: &JsValue) {
-    let (axis, panned, sx, sy) = PAN.with(|p| {
+    let (axis, panned, sx, sy, line) = PAN.with(|p| {
         let p = p.borrow();
-        (p.axis, p.panned, p.sx, p.sy)
+        (p.axis, p.panned, p.sx, p.sy, p.line)
     });
     PAN.with(|p| p.borrow_mut().axis = PanAxis::None);
     if axis == PanAxis::Body && !panned {
@@ -1273,7 +1306,46 @@ fn pan_up(_ev: &JsValue) {
                 repaint();
             }
         }
+    } else if axis == PanAxis::Body && line > 0 {
+        // a dragged line: persist the moved points
+        persist_lines();
     }
+}
+
+/// Translate the dragged line by the grab-to-cursor delta (viewBox px),
+/// moving every point rigidly with the cursor.
+fn line_drag_move(line: i64, sx: f64, sy: f64, x: f64, y: f64) {
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    if plot.cs.is_empty() {
+        return;
+    }
+    let view = current_view(&plot.cs);
+    let step = view_step(&view);
+    let ph_price = (chart_h() - MT - MB) * VOL_FRAC;
+    let span = (view.phi - view.plo).max(f64::EPSILON);
+    let dx = x - sx;
+    let dy = y - sy;
+    let pts = DRAG_PTS
+        .with(|p| p.borrow().clone())
+        .iter()
+        .map(|(t, p)| {
+            let px = ML + step * (time_to_index(&plot.cs, *t) - view.offset) + step / 2.0;
+            let py = MT + (view.phi - *p) / span * ph_price;
+            (
+                index_to_time(&plot.cs, view.offset + (px + dx - ML) / step - 0.5),
+                view.phi - (py + dy - MT) / ph_price * span,
+            )
+        })
+        .collect::<Vec<_>>();
+    LINES.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(ln) = l.iter_mut().find(|ln| ln.id == line) {
+            ln.pts = pts;
+        }
+    });
+    repaint();
 }
 
 /// The id of the line whose segment passes within a few px of (x, y).
