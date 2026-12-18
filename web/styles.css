@@ -287,6 +287,24 @@ body {
   margin: 0.25em 0;
 }
 
+/* markdown pipe tables (answers and article bodies) */
+.md-table {
+  border-collapse: collapse;
+  margin: 0 0 1.15em;
+  max-width: 650px;
+  font-size: 15px;
+}
+
+.md-table th,
+.md-table td {
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+}
+
+.md-table th {
+  font-weight: 650;
+}
+
 /* footnote references + the footnote list they resolve to — the list
    lives in the ask log, the refs in the body or the answer */
 sup.news-fn {

@@ -41,8 +41,6 @@ and include APA-style citations.
 
 It's {datetime} and {company} ({symbol}) is trading at ${quote} ({chg}).
 
-The user is looking at a news article.
-
 {article}
 
 There are more headlines in the aside:
@@ -52,6 +50,8 @@ There are more headlines in the aside:
 There is also some general information visible:
 
 {info}
+
+{filings}
 ";
 
 const ANSWER_GUIDE: &str = "\
@@ -278,6 +278,7 @@ pub fn handle(
     news: &Arc<crate::news::Cache>,
     meta: &Arc<crate::metadata::Cache>,
     room: &Arc<crate::newsroom::Cache>,
+    filings: &Arc<crate::filings::Cache>,
 ) -> Value {
     let Some(body) = req.json() else {
         return json!({ "ok": false, "error": "expected a JSON body" });
@@ -309,7 +310,7 @@ pub fn handle(
 
     let mut map = sessions.map.lock().unwrap();
     if !map.contains_key(session) {
-        let system = build_system_prompt(hub, news, meta, room, &symbol, &article_url);
+        let system = build_system_prompt(hub, news, meta, room, filings, &symbol, &article_url);
         match build_agent(&system) {
             Ok(agent) => {
                 map.insert(session.to_string(), agent);
@@ -377,11 +378,19 @@ fn build_system_prompt(
     news: &Arc<crate::news::Cache>,
     meta: &Arc<crate::metadata::Cache>,
     room: &Arc<crate::newsroom::Cache>,
+    filings: &Arc<crate::filings::Cache>,
     symbol: &str,
     article_url: &str,
 ) -> String {
     let (price, company, chg) = quote_of(hub, symbol);
-    let article = article_md(room, news, symbol, article_url);
+    let article = if article_url.starts_with("https://www.sec.gov/Archives/") {
+        filing_line(filings, symbol, article_url)
+    } else {
+        format!(
+            "The user is looking at a news article.\n\n{}",
+            article_md(room, news, symbol, article_url)
+        )
+    };
     let headlines = headlines_md(news, symbol);
     let info = info_md(meta, symbol);
 
@@ -394,10 +403,62 @@ fn build_system_prompt(
         .replace("{article}", &article)
         .replace("{headlines}", &headlines)
         .replace("{info}", &info)
+        .replace("{filings}", &filings_md(filings, symbol))
         .trim_end()
         .to_string()
         + "\n\n"
         + ANSWER_GUIDE
+}
+
+/// The one-line context for an embedded EDGAR document: which form the
+/// reader is looking at, linked.
+fn filing_line(filings: &Arc<crate::filings::Cache>, symbol: &str, url: &str) -> String {
+    let form = filings
+        .cached(symbol)
+        .and_then(|v| v.get("filings").and_then(Value::as_array).cloned())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|f| f.get("url").and_then(Value::as_str) == Some(url))
+                .and_then(|f| f.get("form").and_then(Value::as_str).map(String::from))
+        })
+        .unwrap_or_else(|| "filing".to_string());
+    let mut out = format!(
+        "The user is viewing the company's [{form}]({url}) filing.\n\nincluded inline below are the contents of that filing:\n"
+    );
+    // the document verbatim, every line indented so markdown reads it as a
+    // code block — saves the agent a researcher fetch
+    if let Ok((_, bytes)) = crate::filings::doc(url) {
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The symbol's most recent SEC filings as a markdown link list, or empty
+/// when the cache has none for the symbol.
+fn filings_md(filings: &Arc<crate::filings::Cache>, symbol: &str) -> String {
+    let Some(v) = filings.cached(symbol) else {
+        return String::new();
+    };
+    let Some(arr) = v.get("filings").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for f in arr {
+        let form = f.get("form").and_then(Value::as_str).unwrap_or("");
+        let url = f.get("url").and_then(Value::as_str).unwrap_or("");
+        if form.is_empty() || url.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("- [{form}]({url})\n"));
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    format!("The company's most recent SEC filings are:\n\n{}", out.trim_end())
 }
 
 /// The symbol's live price, company name and day change% from the hub.

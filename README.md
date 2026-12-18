@@ -25,6 +25,8 @@ page swaps in the new build with state kept. No API keys, no accounts, no bill.
 
 ![Newsroom view: the article with its headline rail, filings and a follow-up prompt beside the quote sidebar](images/newsroom-2.png)
 
+![Newsroom view: an EDGAR filing embedded with its follow-up Q&A below and the chat counter on its rail row](images/newsroom-filing.png)
+
 ## Quick Start
 
 ```bash

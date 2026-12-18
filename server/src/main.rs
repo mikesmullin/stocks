@@ -184,11 +184,12 @@ fn main() {
     let ask_news = Arc::clone(&news_cache);
     let ask_meta = Arc::clone(&meta_cache);
     let ask_room = Arc::clone(&article_cache);
+    let ask_filings = Arc::clone(&filings_cache);
     let ask_sessions = Arc::new(ask::Sessions::new());
     let ask_log_sessions = Arc::clone(&ask_sessions);
     let ask_counts_sessions = Arc::clone(&ask_sessions);
     server = server.api("/api/ask", move |_state, req| {
-        ask::handle(req, &ask_sessions, &ask_hub, &ask_news, &ask_meta, &ask_room)
+        ask::handle(req, &ask_sessions, &ask_hub, &ask_news, &ask_meta, &ask_room, &ask_filings)
     });
     // the cached follow-up thread for one article, so a refresh re-renders it
     server = server.api("/api/asklog", move |_state, req| {

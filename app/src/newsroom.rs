@@ -31,6 +31,8 @@ thread_local! {
     /// The filing URL currently embedded in the article pane ("" = none);
     /// headline and filing rows highlight against it.
     static FILING_URL: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+    /// One-shot: the persisted ?f= has been resolved against the rail.
+    static FILING_RESOLVED: std::cell::Cell<bool> = std::cell::Cell::new(false);
     /// The symbol the filings rail was last filled for; same stale-drop rule.
     static FIL_SYM: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
     /// The delegated filing click handler, kept alive for the page's life.
@@ -174,36 +176,98 @@ fn fetch_ask_counts() {
 /// thread get none.
 fn mark_ask_counts() {
     let counts = ASK_COUNTS.with(|c| c.borrow().clone());
-    let Some(rows) = js::query_all(".news-row[data-url]") else {
-        return;
-    };
-    let n = js::get_num(&rows, "length") as usize;
-    for i in 0..n {
-        let row = js::get(&rows, &i.to_string());
-        let url = js::call(&row, "getAttribute", &[JsValue::from_str("data-url")])
-            .as_string()
-            .unwrap_or_default();
-        let cnt = counts.get(&url).copied().unwrap_or(0);
-        let Some(t) = js::query_within(&row, ".news-t") else {
+    // headline rows badge their title; filing rows badge the row itself
+    for sel in [".news-row[data-url]", ".filing-row[data-url]"] {
+        let Some(rows) = js::query_all(sel) else {
             continue;
         };
-        // drop any stale indicator, then re-add when there are questions
-        if let Some(old) = js::query_within(&row, ".news-ask") {
-            let _ = js::call(&old, "remove", &[]);
-        }
-        if cnt > 0 {
-            let _ = js::call(
-                &t,
-                "insertAdjacentHTML",
-                &[
-                    JsValue::from_str("beforeend"),
-                    JsValue::from_str(&format!(
-                        "<span class=\"news-ask\"><i class=\"ph ph-chat-dots\"></i>{cnt}</span>"
-                    )),
-                ],
-            );
+        let n = js::get_num(&rows, "length") as usize;
+        for i in 0..n {
+            let row = js::get(&rows, &i.to_string());
+            let url = js::call(&row, "getAttribute", &[JsValue::from_str("data-url")])
+                .as_string()
+                .unwrap_or_default();
+            let cnt = counts.get(&url).copied().unwrap_or(0);
+            let target = if sel.starts_with(".news-row") {
+                js::query_within(&row, ".news-t")
+            } else {
+                Some(row.clone())
+            };
+            let Some(t) = target else {
+                continue;
+            };
+            // drop any stale indicator, then re-add when there are questions
+            if let Some(old) = js::query_within(&row, ".news-ask") {
+                let _ = js::call(&old, "remove", &[]);
+            }
+            if cnt > 0 {
+                let _ = js::call(
+                    &t,
+                    "insertAdjacentHTML",
+                    &[
+                        JsValue::from_str("beforeend"),
+                        JsValue::from_str(&format!(
+                            "<span class=\"news-ask\"><i class=\"ph ph-chat-dots\"></i>{cnt}</span>"
+                        )),
+                    ],
+                );
+            }
         }
     }
+}
+
+/// The url the follow-up thread is attributed to: the embedded filing's
+/// document when one is open, else the open article's headline url.
+fn subject_url() -> String {
+    let filing = FILING_URL.with(|f| f.borrow().clone());
+    if !filing.is_empty() {
+        filing
+    } else {
+        crate::store::news_url()
+    }
+}
+
+/// Clear and re-render the cached follow-up thread for `url` below the
+/// pane; a stale response (the subject moved on) is dropped.
+fn load_ask_log(url: &str) {
+    if let Some(log) = js::query("[data-ask-log]") {
+        js::set(&log, "innerHTML", &JsValue::from_str(""));
+    }
+    if url.is_empty() {
+        return;
+    }
+    let enc = js::describe(&js::call_global(
+        "encodeURIComponent",
+        &[JsValue::from_str(url)],
+    ));
+    let owned_url = url.to_string();
+    rustex1_kit::api::get(&format!("/api/asklog?url={enc}"), None, move |v| {
+        if subject_url() != owned_url {
+            return;
+        }
+        let Some(log) = js::query("[data-ask-log]") else {
+            return;
+        };
+        let turns = js::get(&v, "turns");
+        let Some(arr) = turns.dyn_ref::<js_sys::Array>() else {
+            return;
+        };
+        let mut html = String::new();
+        for i in 0..arr.length() {
+            let t = arr.get(i);
+            let q = js::get_str(&t, "q");
+            let a = js::get_str(&t, "a");
+            let epoch = js::get_num(&t, "t") as i64;
+            let when = if epoch > 0 {
+                format!("<div class=\"ask-q-time\">{}</div>", ago(epoch))
+            } else {
+                String::new()
+            };
+            html.push_str(&format!("<div class=\"ask-q\">{}</div>{when}", esc(&q)));
+            html.push_str(&format!("<div class=\"ask-a\">{}</div>", md_paragraphs(&a)));
+        }
+        js::set(&log, "innerHTML", &JsValue::from_str(&html));
+    });
 }
 
 /// Lazy default: the first time the newsroom becomes visible with no
@@ -226,6 +290,10 @@ fn maybe_autoopen() {
     let Some(rows) = js::query_all(".news-side .news-row[data-url]") else {
         return;
     };
+    // a persisted ?f= owns the pane: the rail opens the filing, not an article
+    if !crate::store::url_filing_hash().is_empty() {
+        return;
+    }
     if js::get_num(&rows, "length") == 0.0 {
         return;
     }
@@ -339,11 +407,6 @@ pub fn load(url: &str, title: &str) {
     // an article takes the pane back from any open filing
     FILING_URL.with(|f| *f.borrow_mut() = String::new());
     mark_filings_active();
-    // a new article resets the follow-up thread; the cached turns for this
-    // url (if any) are re-rendered below
-    if let Some(log) = js::query("[data-ask-log]") {
-        js::set(&log, "innerHTML", &JsValue::from_str(""));
-    }
     set_note(
         "<i class=\"ph ph-circle-notch ph-spin\"></i><i class=\"ph ph-robot\"></i>fetching article…",
     );
@@ -355,36 +418,8 @@ pub fn load(url: &str, title: &str) {
             &[JsValue::from_str(s)],
         ))
     };
-    // re-render the cached follow-up thread for this article, if any — a
-    // refresh lands back on the same conversation
-    let owned_url = url.to_string();
-    rustex1_kit::api::get(&format!("/api/asklog?url={}", enc(url)), None, move |v| {
-        if WANTED.with(|w| *w.borrow() != owned_url) {
-            return;
-        }
-        let Some(log) = js::query("[data-ask-log]") else {
-            return;
-        };
-        let turns = js::get(&v, "turns");
-        let Some(arr) = turns.dyn_ref::<js_sys::Array>() else {
-            return;
-        };
-        let mut html = String::new();
-        for i in 0..arr.length() {
-            let t = arr.get(i);
-            let q = js::get_str(&t, "q");
-            let a = js::get_str(&t, "a");
-            let epoch = js::get_num(&t, "t") as i64;
-            let when = if epoch > 0 {
-                format!("<div class=\"ask-q-time\">{}</div>", ago(epoch))
-            } else {
-                String::new()
-            };
-            html.push_str(&format!("<div class=\"ask-q\">{}</div>{when}", esc(&q)));
-            html.push_str(&format!("<div class=\"ask-a\">{}</div>", md_paragraphs(&a)));
-        }
-        js::set(&log, "innerHTML", &JsValue::from_str(&html));
-    });
+    // re-render the cached follow-up thread for this article, if any
+    load_ask_log(url);
     let mut path = format!("/api/newsroom?url={}", enc(url));
     if !title.is_empty() {
         path.push_str(&format!("&title={}", enc(title)));
@@ -509,14 +544,14 @@ fn ask() {
     // and the open article's url (the server pulls the rest from its caches);
     // the session keys the retained-history agent the question appends to
     js::set(&payload, "symbol", &JsValue::from_str(&crate::store::selected()));
-    js::set(&payload, "article_url", &JsValue::from_str(&crate::store::news_url()));
+    js::set(&payload, "article_url", &JsValue::from_str(&subject_url()));
     rustex1_kit::api::post_json("/api/ask", &payload, move |v| {
         remove_pending();
         let answer = js::get_str(&v, "answer");
         if !answer.is_empty() {
             append_turn("a", &answer, 0);
             // the rail's indicator for this article gains a question
-            let url = crate::store::news_url();
+            let url = subject_url();
             ASK_COUNTS.with(|c| *c.borrow_mut().entry(url).or_insert(0) += 1);
             mark_ask_counts();
         } else {
@@ -616,6 +651,19 @@ fn md_blocks(md: &str, br: bool) -> String {
         let d = l.chars().take_while(|c| c.is_ascii_digit()).count();
         d > 0 && l[d..].starts_with(". ")
     };
+    // a pipe-table separator row: pipes, dashes, colons and spaces only
+    let is_sep = |l: &str| {
+        l.starts_with('|')
+            && l.contains('-')
+            && l.chars().all(|c| c == '|' || c == '-' || c == ':' || c == ' ')
+    };
+    let split_row = |l: &str| -> Vec<String> {
+        l.trim()
+            .trim_matches('|')
+            .split('|')
+            .map(|c| c.trim().to_string())
+            .collect()
+    };
     let hashes = |l: &str| l.chars().take_while(|c| *c == '#').count();
     let is_heading = |l: &str| {
         let h = hashes(l);
@@ -679,6 +727,39 @@ fn md_blocks(md: &str, br: bool) -> String {
                     i += 1;
                 }
                 out.push_str(&format!("<ol>{items}</ol>"));
+            } else if l.starts_with('|') && i + 1 < lines.len() && is_sep(lines[i + 1]) {
+                if !para_lines.is_empty() {
+                    out.push_str(&format!("<p>{}</p>", join(&para_lines)));
+                    para_lines.clear();
+                }
+                let header = split_row(l);
+                let aligns: Vec<&str> = split_row(lines[i + 1])
+                    .iter()
+                    .map(|c| match (c.starts_with(':'), c.ends_with(':')) {
+                        (true, true) => "center",
+                        (false, true) => "right",
+                        _ => "left",
+                    })
+                    .collect();
+                i += 2;
+                let mut head = String::new();
+                for (j, c) in header.iter().enumerate() {
+                    let a = aligns.get(j).copied().unwrap_or("left");
+                    head.push_str(&format!("<th style=\"text-align:{a}\">{}</th>", md_inline(c)));
+                }
+                let mut body = String::new();
+                while i < lines.len() && lines[i].starts_with('|') {
+                    body.push_str("<tr>");
+                    for (j, c) in split_row(lines[i]).iter().enumerate() {
+                        let a = aligns.get(j).copied().unwrap_or("left");
+                        body.push_str(&format!("<td style=\"text-align:{a}\">{}</td>", md_inline(c)));
+                    }
+                    body.push_str("</tr>");
+                    i += 1;
+                }
+                out.push_str(&format!(
+                    "<table class=\"md-table\"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+                ));
             } else {
                 para_lines.push(l);
                 i += 1;
@@ -1069,12 +1150,36 @@ pub fn load_filings(sym: &str) {
         }
         set_side(&box_, &out);
         mark_filings_active();
+        // a persisted ?f= hash wins: open the matching filing once
+        if !FILING_RESOLVED.with(|f| f.get()) {
+            FILING_RESOLVED.with(|f| f.set(true));
+            let want = crate::store::url_filing_hash();
+            if !want.is_empty() && FILING_URL.with(|f| f.borrow().is_empty()) {
+                for i in 0..arr.length() {
+                    let u = js::get_str(&arr.get(i), "url");
+                    if crate::store::headline_hash(&u) == want {
+                        open_filing(&u);
+                        break;
+                    }
+                }
+            }
+        }
     });
 }
 
 /// Embed a filing document in the article pane: the pane is the same one
 /// the article text lives in, so an iframe replaces it wholesale and the
 /// next headline click replaces the iframe back.
+/// The filing url currently embedded ("" when an article owns the pane).
+pub fn filing_url() -> String {
+    FILING_URL.with(|f| f.borrow().clone())
+}
+
+/// Drop the embedded filing (an article is taking the pane back).
+pub fn clear_filing() {
+    FILING_URL.with(|f| *f.borrow_mut() = String::new());
+}
+
 pub fn open_filing(url: &str) {
     if url.is_empty() {
         return;
@@ -1098,6 +1203,10 @@ pub fn open_filing(url: &str) {
     );
     mark_active();
     mark_filings_active();
+    // the filing's own follow-up thread shows below the document
+    load_ask_log(url);
+    // mirror the selection into the querystring as &f= (drops &h=)
+    crate::store::persist(&crate::store::selected());
 }
 
 /// Highlight the filing row whose document is embedded

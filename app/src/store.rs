@@ -479,6 +479,21 @@ pub fn url_headline_hash() -> String {
     String::new()
 }
 
+/// The `?f=` filing hash on the document URL ("" when absent) — the
+/// persisted filing selection, mutually exclusive with `?h=`.
+pub fn url_filing_hash() -> String {
+    let loc = js::get(&js::global(), "location");
+    let search = js::get_str(&loc, "search");
+    for pair in search.trim_start_matches('?').split('&') {
+        if let Some((key, val)) = pair.split_once('=') {
+            if key == "f" && !val.is_empty() {
+                return val.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 /// A short stable digest of an article url for the `?h=` querystring.
 /// FNV-1a, low 32 bits as 8 hex chars: the headline set is small (<10),
 /// so a collision never happens in practice.
@@ -513,21 +528,34 @@ pub fn persist(sym: &str) {
     if !sym.is_empty() {
         want.push_str(&format!("?s={sym}"));
     }
-    // the open article rides along as &h=<hash> so a refresh keeps the
-    // selection; before an article is open (boot), keep whatever hash the
-    // URL already carries so it survives until it is re-opened
-    let article_hash = if !news_url().is_empty() {
+    // &h= (article) and &f= (filing) are mutually exclusive: whichever is
+    // open owns the querystring; before either opens (boot) keep whatever
+    // the URL already carries so it survives until re-opened
+    let filing = crate::newsroom::filing_url();
+    let article_hash = if !filing.is_empty() {
+        String::new()
+    } else if !news_url().is_empty() {
         headline_hash(&news_url())
     } else {
         url_headline_hash()
     };
-    if !article_hash.is_empty() {
+    let filing_hash = if !filing.is_empty() {
+        headline_hash(&filing)
+    } else if !news_url().is_empty() {
+        String::new()
+    } else {
+        url_filing_hash()
+    };
+    for (key, hash) in [("h", article_hash), ("f", filing_hash)] {
+        if hash.is_empty() {
+            continue;
+        }
         if want.is_empty() {
             want.push('?');
         } else {
             want.push('&');
         }
-        want.push_str(&format!("h={article_hash}"));
+        want.push_str(&format!("{key}={hash}"));
     }
     if js::get_str(&loc, "search") == want {
         return;
@@ -554,6 +582,9 @@ pub fn open_news(url: &str, title: &str, origin: &str) {
     // the newsroom lives at its own permalink — the router pushes a
     // path-only URL, so re-mirror the selection behind it
     mjs::router_set("/news");
+    // an article takes the pane back from any open filing before the
+    // querystring is re-mirrored, so &f= drops as &h= lands
+    crate::newsroom::clear_filing();
     persist(&selected());
     crate::newsroom::load(url, title);
 }
