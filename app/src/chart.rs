@@ -34,6 +34,34 @@ pub const PERIODS: &[Period] = &[
     Period { key: "All", range: "all", interval: "1M" },
 ];
 
+/// A plain-English gloss of a period button, for its tooltip.
+pub fn period_desc(p: &Period) -> String {
+    let range = match p.range {
+        "1d" => "1 day",
+        "5d" => "5 days",
+        "1mo" => "1 month",
+        "3mo" => "3 months",
+        "6mo" => "6 months",
+        "ytd" => "year to date",
+        "1y" => "1 year",
+        "5y" => "5 years",
+        "all" => "all history",
+        other => other,
+    };
+    let interval = match p.interval {
+        "1m" => "1 minute",
+        "5m" => "5 minutes",
+        "30m" => "30 minutes",
+        "1h" => "1 hour",
+        "2h" => "2 hours",
+        "1d" => "1 day",
+        "1w" => "1 week",
+        "1M" => "1 month",
+        other => other,
+    };
+    format!("{range} in {interval} intervals")
+}
+
 const PERIOD_LS_PREFIX: &str = "stock.chartPeriod.";
 const VIEW_LS_PREFIX: &str = "stock.chartView.";
 /// The default selection when nothing is persisted: the 3M button.
@@ -1914,15 +1942,68 @@ fn build_svg(cs: &[Candle], view: View) -> String {
     // date labels, ~6 evenly spaced across the full plot width; the date at
     // each position is interpolated from the view, so the axis always fills
     // the width and only the dates change with zoom/pan
-    let n_lbl = 6;
-    for k in 0..n_lbl {
-        let x = ML + pw * (k as f64 + 0.5) / n_lbl as f64;
-        let idx = view.offset + (x - ML) / step - 0.5;
-        s.push_str(&format!(
-            "<text class=\"cc-lbl\" x=\"{x:.1}\" y=\"{yb:.1}\" text-anchor=\"middle\">{lab}</text>",
-            yb = H - 10.0,
-            lab = date_label(index_to_time(cs, idx) as i64)
-        ));
+    let yb = H - 10.0;
+    let t0 = index_to_time(cs, view.offset) as i64;
+    let t1 = index_to_time(cs, view.offset + view.count) as i64;
+    if t1 - t0 < 3 * 86_400 {
+        // under ~3 days: hour ticks, day numbers at the boundaries
+        let span_h = ((t1 - t0) / 3600).max(1);
+        let step_h = if span_h <= 8 {
+            1
+        } else if span_h <= 16 {
+            2
+        } else if span_h <= 32 {
+            3
+        } else if span_h <= 72 {
+            6
+        } else {
+            12
+        };
+        let step_s = step_h * 3600;
+        let x_of_t = |t: i64| ML + pw * ((t - t0) as f64) / ((t1 - t0) as f64).max(1.0);
+        // ticks live where the candles do; past the last bar there is no
+        // time to mark
+        let t_end = t1.min(cs[n - 1].t);
+        // day numbers at each midnight in the window
+        let mut midnights: Vec<i64> = Vec::new();
+        let mut mm = (t0.div_euclid(86_400) + 1) * 86_400;
+        while mm <= t_end {
+            midnights.push(mm);
+            mm += 86_400;
+        }
+        for &m in &midnights {
+            let x = x_of_t(m);
+            if x >= ML && x <= W - MR {
+                let (_, _, d) = civil_from_days(m.div_euclid(86_400));
+                s.push_str(&format!(
+                    "<text class=\"cc-lbl\" x=\"{x:.1}\" y=\"{yb:.1}\" text-anchor=\"middle\">{d}</text>"
+                ));
+            }
+        }
+        // hour ticks between, skipping any hugging a midnight
+        let mut t = (t0.div_euclid(3600) + 1) * 3600;
+        while t <= t_end {
+            if !midnights.iter().any(|&m| (t - m).abs() < step_s / 2) {
+                let x = x_of_t(t);
+                if x >= ML && x <= W - MR {
+                    let hh = (t % 86_400) / 3600;
+                    s.push_str(&format!(
+                        "<text class=\"cc-lbl\" x=\"{x:.1}\" y=\"{yb:.1}\" text-anchor=\"middle\">{hh:02}:00</text>"
+                    ));
+                }
+            }
+            t += step_s;
+        }
+    } else {
+        let n_lbl = 6;
+        for k in 0..n_lbl {
+            let x = ML + pw * (k as f64 + 0.5) / n_lbl as f64;
+            let idx = view.offset + (x - ML) / step - 0.5;
+            s.push_str(&format!(
+                "<text class=\"cc-lbl\" x=\"{x:.1}\" y=\"{yb:.1}\" text-anchor=\"middle\">{lab}</text>",
+                lab = date_label(index_to_time(cs, idx) as i64)
+            ));
+        }
     }
 
     // range tool: start/end values — prices in the right margin, dates
@@ -2239,9 +2320,9 @@ fn on_move(ev: &JsValue) {
     js::set_attr(&cross.ybg, "height", &num(16.0));
     js::set_attr(&cross.ylab, "y", &num(y + 3.5));
     js::set_text(&cross.ylab, &fmt::price(price));
-    js::set_attr(&cross.xbg, "x", &num(cx - 24.0));
+    js::set_attr(&cross.xbg, "x", &num(cx - 38.0));
     js::set_attr(&cross.xbg, "y", &num(H - 24.0));
-    js::set_attr(&cross.xbg, "width", &num(48.0));
+    js::set_attr(&cross.xbg, "width", &num(76.0));
     js::set_attr(&cross.xbg, "height", &num(15.0));
     js::set_attr(&cross.xlab, "x", &num(cx));
     let xlab_t = if beyond {
@@ -2249,7 +2330,7 @@ fn on_move(ev: &JsValue) {
     } else {
         plot.cs[i].t
     };
-    js::set_text(&cross.xlab, &date_label(xlab_t));
+    js::set_text(&cross.xlab, &local_label(xlab_t));
     js::set(
         &cross.ohlc,
         "innerHTML",
@@ -2279,6 +2360,24 @@ fn date_label(t: i64) -> String {
     let (y, m, d) = civil_from_days(t.div_euclid(86_400));
     let _ = y;
     format!("{} {d}", MONTHS[(m - 1).clamp(0, 11) as usize])
+}
+
+/// The crosshair's x label: the local calendar day plus the local clock
+/// time ("Dec 6 2:26p"), read off a Date so the viewer's zone applies.
+fn local_label(t: i64) -> String {
+    let g = js::global();
+    let ctor = js::get(&g, "Date");
+    let reflect = js::get(&g, "Reflect");
+    let args = js::new_array();
+    js::push(&args, &JsValue::from_f64(t as f64 * 1000.0));
+    let d = js::call(&reflect, "construct", &[ctor, args.into()]);
+    let mo = js::call(&d, "getMonth", &[]).as_f64().unwrap_or(0.0) as usize;
+    let day = js::call(&d, "getDate", &[]).as_f64().unwrap_or(0.0) as i64;
+    let hr = js::call(&d, "getHours", &[]).as_f64().unwrap_or(0.0) as i64;
+    let mi = js::call(&d, "getMinutes", &[]).as_f64().unwrap_or(0.0) as i64;
+    let h12 = if hr % 12 == 0 { 12 } else { hr % 12 };
+    let ap = if hr < 12 { "a" } else { "p" };
+    format!("{} {day} {h12}:{mi:02}{ap}", MONTHS[mo.clamp(0, 11)])
 }
 
 /// Howard Hinnant's `civil_from_days` — days since 1970-01-01 to

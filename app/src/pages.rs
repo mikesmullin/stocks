@@ -194,6 +194,7 @@ fn chart_card() -> Node {
                                 .class(cls)
                                 .attr("type", "button")
                                 .attr("data-period", p.key)
+                                .attr("title", &crate::chart::period_desc(p))
                                 .child(lit(p.key))
                                 .on("click", &format!("setPeriod('{}')", p.key))
                         })

@@ -175,7 +175,7 @@ fn session(cand: &str, resolution: &str, bars: usize) -> Result<Vec<Candle>, Str
     send(
         &mut ws,
         "resolve_symbol",
-        json!([cs, "sds_sym_1", format!("={}", json!({ "adjustment": "splits", "symbol": cand }))]),
+        json!([cs, "sds_sym_1", format!("={}", json!({ "adjustment": "splits", "session": "extended", "symbol": cand }))]),
     )?;
     send(
         &mut ws,

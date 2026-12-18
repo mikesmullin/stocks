@@ -1,5 +1,5 @@
 target/
 tools/
 web/pkg/
-tmp/
+/tmp/
 tv-*.js
