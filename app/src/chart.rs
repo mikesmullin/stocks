@@ -148,10 +148,13 @@ fn view_step(v: &View) -> f64 {
 }
 
 /// Clamp a view's offset/count so the window stays inside the candles.
+/// The high bound lets the last candle slide toward the left edge (but not
+/// past it), so panning left grows empty "future" space right of the last
+/// candle — TradingView's rightOffset.
 fn clamp_view(v: &View, n: usize) -> View {
     let n = n as f64;
     let count = v.count.clamp(MIN_BARS.min(n), n);
-    let offset = v.offset.clamp(0.0, (n - count).max(0.0));
+    let offset = v.offset.clamp(0.0, (n - 2.0).max(0.0));
     View {
         offset,
         count,
@@ -546,6 +549,8 @@ enum PanAxis {
     X,
     /// right price scale — zoom the price range
     Y,
+    /// chart body — pan (horizontal always, vertical when manual)
+    Body,
 }
 
 #[derive(Default)]
@@ -559,6 +564,8 @@ struct Pan {
     count: f64,
     plo: f64,
     phi: f64,
+    /// a Body drag that actually moved (vs a click that settles/clears)
+    panned: bool,
 }
 
 thread_local! {
@@ -754,41 +761,27 @@ fn on_down(ev: &JsValue) {
             start_pan(PanAxis::Y, x, y, ev);
             return;
         }
-    }
-    if !js::get_bool(ev, "shiftKey") {
-        let settled = RANGE.with(|r| {
-            let mut r = r.borrow_mut();
-            if r.state == RState::Armed {
-                r.state = RState::Set;
-                true
-            } else {
-                false
+        if !js::get_bool(ev, "shiftKey") {
+            // plain LMB in the plot: a candidate pan; a click with no
+            // movement settles/clears the range tool on mouseup
+            start_pan(PanAxis::Body, x, y, ev);
+            return;
+        }
+        // shift+LMB: range measurement
+        let _ = js::call(ev, "preventDefault", &[]);
+        on_leave(); // the crosshair yields to the range tool
+        RANGE.with(|r| {
+            *r.borrow_mut() = Range {
+                x0: x,
+                y0: y,
+                x1: x,
+                y1: y,
+                state: RState::Drag,
             }
         });
-        if settled {
-            draw_range();
-        } else if RANGE.with(|r| r.borrow().state != RState::Idle) {
-            reset_range();
-        }
-        return;
+        wire_range();
+        draw_range();
     }
-    let Some((x, y)) = view_xy(ev) else {
-        return;
-    };
-    // no text selection / native drag for the duration of the draw
-    let _ = js::call(ev, "preventDefault", &[]);
-    on_leave(); // the crosshair yields to the range tool
-    RANGE.with(|r| {
-        *r.borrow_mut() = Range {
-            x0: x,
-            y0: y,
-            x1: x,
-            y1: y,
-            state: RState::Drag,
-        }
-    });
-    wire_range();
-    draw_range();
 }
 
 /// Begin an axis drag: snapshot the view, remember the grab point, and
@@ -811,6 +804,7 @@ fn start_pan(axis: PanAxis, x: f64, y: f64, ev: &JsValue) {
             count: view.count,
             plo: view.plo,
             phi: view.phi,
+            panned: false,
         }
     });
     on_leave(); // the crosshair yields to the pan
@@ -833,9 +827,9 @@ fn pan_move(ev: &JsValue) {
     if n == 0 {
         return;
     }
-    let (axis, sx, sy, offset, count, plo, phi) = PAN.with(|p| {
+    let (axis, sx, sy, offset, count, plo, phi, panned) = PAN.with(|p| {
         let p = p.borrow();
-        (p.axis, p.sx, p.sy, p.offset, p.count, p.plo, p.phi)
+        (p.axis, p.sx, p.sy, p.offset, p.count, p.plo, p.phi, p.panned)
     });
     if axis == PanAxis::None {
         return;
@@ -857,6 +851,28 @@ fn pan_move(ev: &JsValue) {
             plo,
             phi,
         }
+    } else if axis == PanAxis::Body {
+        let dx = x - sx;
+        let dy = y - sy;
+        if !panned && dx.abs() + dy.abs() < 3.0 {
+            return; // a click, not a drag — settles/clears on mouseup
+        }
+        PAN.with(|p| p.borrow_mut().panned = true);
+        let step = (W - ML - MR) / count.max(1.0);
+        let mut v = View {
+            offset: offset - dx / step, // drag left reveals newer bars
+            count,
+            plo,
+            phi,
+        };
+        // vertical pan only when the price scale is manual
+        if !PRICE_AUTO.with(|a| a.get()) {
+            let ph_price = (chart_h() - MT - MB) * VOL_FRAC;
+            let d = dy * (phi - plo) / ph_price;
+            v.plo += d;
+            v.phi += d;
+        }
+        v
     } else {
         // price zoom around the centre: the ratio of the grab point to the
         // cursor (both measured from the bottom, 20% padding) scales the
@@ -883,9 +899,30 @@ fn pan_move(ev: &JsValue) {
     repaint();
 }
 
-/// Window mouseup: end the pan.
+/// Window mouseup: end the pan. A Body press that never moved was a
+/// click — settle an armed rectangle or clear a settled one.
 fn pan_up(_ev: &JsValue) {
+    let (axis, panned) = PAN.with(|p| {
+        let p = p.borrow();
+        (p.axis, p.panned)
+    });
     PAN.with(|p| p.borrow_mut().axis = PanAxis::None);
+    if axis == PanAxis::Body && !panned {
+        let settled = RANGE.with(|r| {
+            let mut r = r.borrow_mut();
+            if r.state == RState::Armed {
+                r.state = RState::Set;
+                true
+            } else {
+                false
+            }
+        });
+        if settled {
+            draw_range();
+        } else if RANGE.with(|r| r.borrow().state != RState::Idle) {
+            reset_range();
+        }
+    }
 }
 
 /// Wheel over the chart. Vertical delta zooms the time axis: the right
