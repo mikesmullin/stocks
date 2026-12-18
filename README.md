@@ -23,6 +23,8 @@ page swaps in the new build with state kept. No API keys, no accounts, no bill.
 
 ![Newsroom view: the article with its headline rail beside the quote sidebar](images/newsroom.png)
 
+![Newsroom view: the article with its headline rail, filings and a follow-up prompt beside the quote sidebar](images/newsroom-2.png)
+
 ## Quick Start
 
 ```bash
