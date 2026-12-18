@@ -114,6 +114,12 @@ fn route_methods(d: &mut Def) {
     d.method("isActive", |_this, args| {
         JsValue::from_bool(mjs::router_uri() == js::arg_str(&args, 0))
     });
+    // candlestick period choice: persist + repaint the tag/buttons + reload
+    d.method("setPeriod", |_this, args| {
+        let key = js::arg_str(&args, 0);
+        crate::chart::set_period(&key);
+        JsValue::UNDEFINED
+    });
 }
 
 fn topbar() -> Node {
@@ -164,13 +170,30 @@ fn home() -> JsValue {
 /// `chart.rs`, never by m-js. The panel stays in the DOM while the newsroom
 /// is up (only `hide`d), so the painted SVG survives the visit.
 fn chart_card() -> Node {
+    let active = crate::chart::period_key();
     m("section")
         .bind("class", "'card chart-card' + (isNews() ? ' hide' : '')")
         .kids(vec![
             m("div").class("card-title").kids(vec![
                 m("img").class("title-logo").attr("alt", "").attr("hidden", ""),
                 m("b").attr("data-chart-title", ""),
-                m("span").class("tag").child(lit("3M · 1D")),
+                // compound period list: each button is a (range, interval)
+                // pair; the active one mirrors the persisted choice
+                // (setPeriod repaints it without a remount)
+                m("span").class("period-btns").kids(
+                    crate::chart::PERIODS
+                        .iter()
+                        .map(|p| {
+                            let cls = if p.key == active { "period-btn on" } else { "period-btn" };
+                            m("button")
+                                .class(cls)
+                                .attr("type", "button")
+                                .attr("data-period", p.key)
+                                .child(lit(p.key))
+                                .on("click", &format!("setPeriod('{}')", p.key))
+                        })
+                        .collect(),
+                ),
             ]),
             m("div").class("chart").attr("data-chart", "").child(lit("")),
         ])

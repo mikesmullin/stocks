@@ -36,8 +36,8 @@ const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// ~65 trading days ≈ 3 months of daily bars.
 
-/// Daily candles for `sym` via TradingView; first candidate id that works.
-pub fn candles(sym: &str, bars: usize) -> Result<(Vec<Candle>, &'static str), String> {
+/// Candles for `sym` at the given TradingView resolution; first candidate id that works.
+pub fn candles(sym: &str, resolution: &str, bars: usize) -> Result<(Vec<Candle>, &'static str), String> {
     let client = logos::client();
     let mut hits = Vec::new();
     for variant in logos::variants(sym) {
@@ -52,7 +52,7 @@ pub fn candles(sym: &str, bars: usize) -> Result<(Vec<Candle>, &'static str), St
     }
     let mut last_err = String::new();
     for cand in &candidates {
-        match session(cand, "1D", bars) {
+        match session(cand, resolution, bars) {
             Ok(cs) => return Ok((cs, "tradingview")),
             Err(e) => {
                 eprintln!("[candles] tradingview {cand}: {e}");

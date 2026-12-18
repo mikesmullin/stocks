@@ -64,7 +64,9 @@ fn main() {
                 "error": "no symbol — try /api/candles?symbol=AAPL",
             });
         }
-        candles::handle(&candle_cache, &sym)
+        let range = req.param("range").unwrap_or_default();
+        let interval = req.param("interval").unwrap_or_default();
+        candles::handle(&candle_cache, &sym, &range, &interval)
     });
 
     // Same data as plain JSON, for curl and for debugging the feed without

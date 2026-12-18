@@ -246,7 +246,7 @@ pub fn serve_sse(hub: &Arc<Hub>, req: &Request, out: &mut Stream<'_>) {
 /// The prior day's close — the reference CHG/CHG% are measured against —
 /// or None when nothing is cached or fetchable.
 fn prior_close(cache: &candles::Cache, sym: &str) -> Option<f64> {
-    let v = candles::handle(cache, sym);
+    let v = candles::handle(cache, sym, "3mo", "1d");
     let bars = v.get("candles").and_then(|c| c.as_array())?;
     // today's UTC midnight — the same day key merge_bars keys on: the
     // source stamps a session at the 9:30 ET open (13:30/14:30 UTC), inside

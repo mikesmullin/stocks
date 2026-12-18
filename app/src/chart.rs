@@ -12,6 +12,66 @@ use wasm_bindgen::JsCast;
 
 use crate::fmt;
 
+/// One candlestick period button: the label on the button and the
+/// (range, interval) pair sent to the server.
+pub struct Period {
+    pub key: &'static str,
+    pub range: &'static str,
+    pub interval: &'static str,
+}
+
+/// The period buttons, in display order. The default chart (3M · 1H) is
+/// the 3M button — the selection when nothing is persisted.
+pub const PERIODS: &[Period] = &[
+    Period { key: "1D",  range: "1d",  interval: "1m" },
+    Period { key: "5D",  range: "5d",  interval: "5m" },
+    Period { key: "1M",  range: "1mo", interval: "30m" },
+    Period { key: "3M",  range: "3mo", interval: "1h" },
+    Period { key: "6M",  range: "6mo", interval: "2h" },
+    Period { key: "YTD", range: "ytd", interval: "1d" },
+    Period { key: "1Y",  range: "1y",  interval: "1d" },
+    Period { key: "5Y",  range: "5y",  interval: "1w" },
+    Period { key: "All", range: "all", interval: "1M" },
+];
+
+const PERIOD_LS_KEY: &str = "stock.chartPeriod";
+/// The default selection when nothing is persisted: the 3M button.
+const DEFAULT_PERIOD: &str = "3M";
+
+/// The persisted period key (the default 3M when nothing is persisted).
+pub fn period_key() -> String {
+    crate::store::ls_get_key(PERIOD_LS_KEY)
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| DEFAULT_PERIOD.to_string())
+}
+
+/// (range, interval) for the current selection.
+pub fn current_period() -> (String, String) {
+    let key = period_key();
+    match PERIODS.iter().find(|p| p.key == key) {
+        Some(p) => (p.range.to_string(), p.interval.to_string()),
+        None => ("3mo".to_string(), "1h".to_string()),
+    }
+}
+
+/// Persist a period choice, repaint the active button, and reload
+/// the chart for the selected symbol at the new period.
+pub fn set_period(key: &str) {
+    crate::store::ls_set_key(PERIOD_LS_KEY, key);
+    if let Some(rows) = js::query_all(".period-btn") {
+        let n = js::get_num(&rows, "length") as usize;
+        for i in 0..n {
+            let btn = js::get(&rows, &i.to_string());
+            let k = js::call(&btn, "getAttribute", &[JsValue::from_str("data-period")])
+                .as_string()
+                .unwrap_or_default();
+            let cls = if k == key { "period-btn on" } else { "period-btn" };
+            js::set_attr(&btn, "class", cls);
+        }
+    }
+    load(&crate::store::selected());
+}
+
 #[derive(Clone)]
 struct Candle {
     t: i64,
@@ -141,7 +201,8 @@ pub fn load(sym: &str) {
     crate::logo::ensure_title(sym);
     set_html("<p class=\"muted chart-note\">loading candles…</p>");
 
-    let path = format!("/api/candles?symbol={sym}");
+    let (p_range, p_interval) = current_period();
+    let path = format!("/api/candles?symbol={sym}&range={p_range}&interval={p_interval}");
     let owned = sym.to_string();
     rustex1_kit::api::get(&path, None, move |v| {
         let sym = owned.as_str();

@@ -893,6 +893,31 @@ body {
   vertical-align: middle;
 }
 
+/* candlestick period list: a segmented control in the chart title.
+   the active button takes the accent pill; inactive stays muted */
+.period-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.period-btn {
+  font: 11px/1 var(--mono);
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 7px;
+  cursor: pointer;
+}
+.period-btn:hover {
+  color: var(--accent-2);
+}
+.period-btn.on {
+  color: var(--accent-2);
+  border-color: #43301f;
+  background: #1c1410;
+}
+
 .q-sym {
   font-size: 14px;
   letter-spacing: 0.2px;

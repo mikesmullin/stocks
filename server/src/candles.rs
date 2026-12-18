@@ -43,6 +43,30 @@ const FAIL_COOLDOWN_MS: u64 = 30_000;
 /// SQLite cache location (relative to the server's working directory).
 pub(crate) const DB_PATH: &str = "tmp/stock.db";
 
+/// (TradingView resolution, bar count) for a (range, interval) pair.
+/// Unknown pairs — and the quote feed's daily request — fall back to the
+/// historical 70 daily bars.
+fn period_params(range: &str, interval: &str) -> (&'static str, usize) {
+    match (range, interval) {
+        ("1d", "1m") => ("1", 390),
+        ("5d", "5m") => ("5", 390),
+        ("1mo", "30m") => ("30", 280),
+        ("3mo", "1h") => ("60", 420),
+        ("6mo", "2h") => ("120", 420),
+        ("ytd", "1d") => ("1D", ytd_bars()),
+        ("1y", "1d") => ("1D", 252),
+        ("5y", "1w") => ("1W", 260),
+        ("all", "1M") => ("1M", 600),
+        _ => ("1D", FULL_BARS),
+    }
+}
+
+/// Approximate trading-day count from Jan 1 to now (for the YTD range).
+fn ytd_bars() -> usize {
+    let day_of_year = ((now_ms() / 1000) / 86400) as usize % 365;
+    (day_of_year * 5 / 7).clamp(1, 252)
+}
+
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS candles (
     symbol     TEXT PRIMARY KEY,
     fetched_ms INTEGER NOT NULL,
@@ -143,11 +167,19 @@ fn cooled(fail_at: u64, now: u128) -> bool {
     (now as u64).saturating_sub(fail_at) < FAIL_COOLDOWN_MS
 }
 
-pub fn handle(cache: &Cache, sym: &str) -> Value {
-    if let Some(v) = cache.cached(sym, TTL_MS) {
-        // Cache is inside the week: refresh only the missing recent sessions,
-        // fetching only the delta window — never the full history again.
-        return maybe_delta(cache, sym, &v).unwrap_or(v);
+pub fn handle(cache: &Cache, sym: &str, range: &str, interval: &str) -> Value {
+    let range = if range.is_empty() { "3mo" } else { range };
+    let interval = if interval.is_empty() { "1h" } else { interval };
+    let key = format!("{sym}|{range}|{interval}");
+    let (resolution, bars) = period_params(range, interval);
+
+    if let Some(v) = cache.cached(&key, TTL_MS) {
+        // Cache is inside the week: daily bars refresh only the missing recent
+        // sessions (the delta window); other intervals are served as-is.
+        if interval == "1d" {
+            return maybe_delta(cache, sym, &key, &v, resolution).unwrap_or(v);
+        }
+        return v;
     }
     let now = now_ms();
     let mut errs: Vec<String> = Vec::new();
@@ -156,10 +188,10 @@ pub fn handle(cache: &Cache, sym: &str) -> Value {
     if cooled(cache.tv_fail.load(Ordering::Relaxed), now) {
         errs.push("tradingview: cooling down".to_string());
     } else {
-        match tvcandles::candles(sym, FULL_BARS) {
+        match tvcandles::candles(sym, resolution, bars) {
             Ok((candles, source)) => {
-                let v = payload(sym, &candles, source);
-                cache.put(sym, &v);
+                let v = payload(sym, range, interval, &candles, source);
+                cache.put(&key, &v);
                 return v;
             }
             Err(e) => {
@@ -170,7 +202,7 @@ pub fn handle(cache: &Cache, sym: &str) -> Value {
     }
 
     // 2 · the sqlite cache, however old
-    if let Some(mut v) = cache.stored(sym) {
+    if let Some(mut v) = cache.stored(&key) {
         v["error"] = json!(format!("{} — serving cached candles", errs.join(" | ")));
         return v;
     }
@@ -184,12 +216,12 @@ pub fn handle(cache: &Cache, sym: &str) -> Value {
         .map(|v| v == "1")
         .unwrap_or(false)
     {
-        return demo_payload(sym, &last_err);
+        return demo_payload(sym, range, interval, &last_err);
     }
     json!({
         "symbol": sym,
-        "range": "3mo",
-        "interval": "1d",
+        "range": range,
+        "interval": interval,
         "source": "",
         "demo": false,
         "error": last_err,
@@ -218,7 +250,7 @@ fn parse_bars(v: &Value) -> Option<Vec<Candle>> {
 /// recent window from the chain and merge it over the cached bars. None when
 /// the cache is already current, or the delta fetch failed — the cache is
 /// served as-is either way.
-fn maybe_delta(cache: &Cache, sym: &str, v: &Value) -> Option<Value> {
+fn maybe_delta(cache: &Cache, sym: &str, key: &str, v: &Value, resolution: &str) -> Option<Value> {
     let bars = parse_bars(v)?;
     let last_t = bars.last()?.t;
     let today = (now_ms() / 1000) as i64 / 86_400 * 86_400;
@@ -226,19 +258,21 @@ fn maybe_delta(cache: &Cache, sym: &str, v: &Value) -> Option<Value> {
         return None;
     }
     let now = now_ms();
-    let delta = delta_fetch(cache, sym, now)?;
+    let delta = delta_fetch(cache, sym, resolution, now)?;
     let merged = merge_bars(&bars, &delta);
     let source = v.get("source").and_then(|s| s.as_str()).unwrap_or("");
-    let out = payload(sym, &merged, source);
-    cache.put(sym, &out);
+    let range = v.get("range").and_then(|s| s.as_str()).unwrap_or("3mo");
+    let interval = v.get("interval").and_then(|s| s.as_str()).unwrap_or("1h");
+    let out = payload(sym, range, interval, &merged, source);
+    cache.put(key, &out);
     Some(out)
 }
 
 /// The recent window from tradingview. None when the fetch failed or the
 /// source is cooling down — the cache is served as-is either way.
-fn delta_fetch(cache: &Cache, sym: &str, now: u128) -> Option<Vec<Candle>> {
+fn delta_fetch(cache: &Cache, sym: &str, resolution: &str, now: u128) -> Option<Vec<Candle>> {
     if !cooled(cache.tv_fail.load(Ordering::Relaxed), now) {
-        match tvcandles::candles(sym, DELTA_BARS) {
+        match tvcandles::candles(sym, resolution, DELTA_BARS) {
             Ok((c, _)) => return Some(c),
             Err(e) => {
                 cache.tv_fail.store(now as u64, Ordering::Relaxed);
@@ -282,11 +316,11 @@ fn merge_bars(base: &[Candle], delta: &[Candle]) -> Vec<Candle> {
     out
 }
 
-fn payload(sym: &str, candles: &[Candle], source: &str) -> Value {
+fn payload(sym: &str, range: &str, interval: &str, candles: &[Candle], source: &str) -> Value {
     json!({
         "symbol": sym,
-        "range": "3mo",
-        "interval": "1d",
+        "range": range,
+        "interval": interval,
         "source": source,
         "demo": false,
         "error": "",
@@ -302,12 +336,12 @@ fn payload(sym: &str, candles: &[Candle], source: &str) -> Value {
 /// Deterministic per-symbol synthetic daily candles: a seeded random walk
 /// over the last ~65 weekdays. Labelled `demo: true` everywhere it surfaces;
 /// never written to the cache.
-fn demo_payload(sym: &str, err: &str) -> Value {
+fn demo_payload(sym: &str, range: &str, interval: &str, err: &str) -> Value {
     let candles = demo_candles(sym);
     json!({
         "symbol": sym,
-        "range": "3mo",
-        "interval": "1d",
+        "range": range,
+        "interval": interval,
         "source": "demo",
         "demo": true,
         "error": format!("{err} — showing labelled demo candles"),
