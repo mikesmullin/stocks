@@ -412,6 +412,13 @@ fn build_system_prompt(
 
 /// The one-line context for an embedded EDGAR document: which form the
 /// reader is looking at, linked.
+/// Defensive cap on the inlined filing: a full document can exceed the
+/// model's context window, so keep roughly the first 900K tokens.
+const FILING_TOKEN_BUDGET: usize = 900_000;
+/// Rough chars-per-token for EDGAR HTML, turning the budget above into a
+/// byte slice.
+const CHARS_PER_TOKEN: usize = 4;
+
 fn filing_line(filings: &Arc<crate::filings::Cache>, symbol: &str, url: &str) -> String {
     let form = filings
         .cached(symbol)
@@ -428,7 +435,15 @@ fn filing_line(filings: &Arc<crate::filings::Cache>, symbol: &str, url: &str) ->
     // the document verbatim, every line indented so markdown reads it as a
     // code block — saves the agent a researcher fetch
     if let Ok((_, bytes)) = crate::filings::doc(url) {
-        for line in String::from_utf8_lossy(&bytes).lines() {
+        let text = String::from_utf8_lossy(&bytes);
+        // cut at a line boundary so the slice stays whole lines
+        let mut end = text.len().min(FILING_TOKEN_BUDGET * CHARS_PER_TOKEN);
+        if end < text.len() {
+            if let Some(nl) = text[..end].rfind('\n') {
+                end = nl;
+            }
+        }
+        for line in text[..end].lines() {
             out.push_str("    ");
             out.push_str(line);
             out.push('\n');

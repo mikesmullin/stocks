@@ -527,6 +527,26 @@ ol.news-fns li {
   min-height: 0;
 }
 
+/* a filing with a question up: the document holds the top half and the
+   thread the bottom half, each scrolling on its own */
+.news-scroll:has(.news-body > .filing-frame):has(.ask-log .ask-q) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.news-scroll:has(.news-body > .filing-frame):has(.ask-log .ask-q) .news-body {
+  flex: 0 0 50%;
+  height: auto;
+  min-height: 0;
+}
+
+.news-scroll:has(.news-body > .filing-frame):has(.ask-log .ask-q) .ask-log {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .news-empty {
   padding: 6px 0;
   font-size: 12px;
