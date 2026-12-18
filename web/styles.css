@@ -305,6 +305,13 @@ body {
   font-weight: 650;
 }
 
+/* a highlighted passage: translucent yellow, click to remove */
+.hi {
+  background: rgba(250, 204, 21, 0.35);
+  border-radius: 2px;
+  cursor: pointer;
+}
+
 /* footnote references + the footnote list they resolve to — the list
    lives in the ask log, the refs in the body or the answer */
 sup.news-fn {

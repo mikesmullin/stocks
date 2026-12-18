@@ -276,6 +276,7 @@ fn load_ask_log(url: &str) {
         }
         html.push_str(&ask_copy_html());
         js::set(&log, "innerHTML", &JsValue::from_str(&html));
+        reapply_highlights();
     });
 }
 
@@ -496,6 +497,7 @@ pub fn load(url: &str, title: &str) {
             render(&text),
             source_link(&crate::store::news_origin())
         ));
+        reapply_highlights();
     });
 }
 
@@ -583,17 +585,16 @@ pub fn bind_ask() {
         if js::is_missing(&btn) {
             return JsValue::UNDEFINED;
         }
-        // the whole thread as the researcher's transcript markdown
-        let turns = ASK_TURNS.with(|t| t.borrow().clone());
-        let blocks: Vec<String> = turns
-            .iter()
-            .filter(|(_, a)| !a.trim().is_empty())
-            .map(|(q, a)| {
-                let q1 = q.split_whitespace().collect::<Vec<_>>().join(" ");
-                format!("> User: {q1}\n\n{}", a.trim())
-            })
-            .collect();
-        let text = blocks.join("\n\n---\n\n");
+        // the whole thread as the researcher's transcript markdown, with
+        // any highlights quoted above their paragraph
+        let stock = js::get(&js::global(), "__stockHi");
+        let text = if js::is_missing(&stock) {
+            String::new()
+        } else {
+            js::call(&stock, "transcript", &[])
+                .as_string()
+                .unwrap_or_default()
+        };
         let clip = js::get(&js::get(&js::global(), "navigator"), "clipboard");
         if !js::is_missing(&clip) && js::get(&clip, "writeText").is_function() {
             let _ = js::call(&clip, "writeText", &[JsValue::from_str(&text)]);
@@ -618,6 +619,278 @@ pub fn bind_ask() {
         "addEventListener",
         &[JsValue::from_str("click"), cp],
     );
+}
+
+// ── highlighter ──────────────────────────────────────────────────────────────
+//
+// Selecting text in an article or an answer wraps it in <span class="hi">;
+// clicking a highlight removes it. The snippets persist per symbol.
+
+/// The DOM surgery lives in a little injected script; wasm only wires the
+/// events and the per-symbol storage.
+const HI_JS: &str = r#"
+window.__stockHi = {
+  wrap() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return '';
+    const range = sel.getRangeAt(0);
+    let node = range.commonAncestorContainer;
+    let scope = null;
+    while (node && node !== document) {
+      const cl = node.classList;
+      if (cl && (cl.contains('news-body') || cl.contains('ask-a'))) { scope = node; break; }
+      node = node.parentNode;
+    }
+    if (!scope) return '';
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+    const targets = [];
+    while (walker.nextNode()) {
+      const t = walker.currentNode;
+      if (range.intersectsNode(t)) targets.push(t);
+    }
+    let text = '';
+    const made = [];
+    for (const t of targets) {
+      let start = 0, end = t.length;
+      if (range.startContainer === t) start = range.startOffset;
+      if (range.endContainer === t) end = range.endOffset;
+      if (start >= end) continue;
+      const span = document.createElement('span');
+      span.className = 'hi';
+      made.push(span);
+      const after = t.splitText(end);
+      const mid = t.splitText(start);
+      t.parentNode.insertBefore(span, after);
+      span.appendChild(mid);
+      text += mid.nodeValue;
+    }
+    for (const sp of made) sp.dataset.hi = text;
+    sel.removeAllRanges();
+    return text;
+  },
+  unwrap(el) {
+    const parent = el.parentNode;
+    if (!parent) return;
+    while (el.firstChild) parent.insertBefore(el.firstChild, el);
+    parent.removeChild(el);
+    parent.normalize();
+  },
+  reapply(snippets) {
+    for (const s of snippets) {
+      if (!s) continue;
+      for (const scope of document.querySelectorAll('.news-body, .ask-a')) {
+        // wrap one occurrence per pass, re-walking until none remain, so a
+        // snippet spanning several text nodes still lands
+        let guard = 0;
+        while (guard++ < 50) {
+          const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+          const nodes = [];
+          while (walker.nextNode()) {
+            const t = walker.currentNode;
+            if (t.parentElement && t.parentElement.classList.contains('hi')) continue;
+            nodes.push(t);
+          }
+          let full = '';
+          const spans = nodes.map(t => { const st = full.length; full += t.nodeValue; return [st, full.length]; });
+          const idx = full.indexOf(s);
+          if (idx === -1) break;
+          const end = idx + s.length;
+          for (let i = 0; i < nodes.length; i++) {
+            const st = spans[i][0], en = spans[i][1];
+            const a = Math.max(idx, st), b = Math.min(end, en);
+            if (a >= b) continue;
+            const t = nodes[i];
+            const span = document.createElement('span');
+            span.className = 'hi';
+            span.dataset.hi = s;
+            const after = t.splitText(b - st);
+            const mid = t.splitText(a - st);
+            t.parentNode.insertBefore(span, after);
+            span.appendChild(mid);
+          }
+        }
+      }
+    }
+  },
+  answerText(a) {
+    const parts = [];
+    for (const block of a.children) {
+      if (block.tagName === 'TABLE') {
+        parts.push(this.tableText(block));
+        continue;
+      }
+      if (block.tagName === 'UL' || block.tagName === 'OL') {
+        parts.push(this.listText(block));
+        continue;
+      }
+      const uniq = [...new Set([...block.querySelectorAll('.hi')].map(s => s.textContent))];
+      const text = block.textContent.trim();
+      if (!text) continue;
+      const prefix = uniq.length ? uniq.map(h => `> ${h}`).join('\n') + '\n\n' : '';
+      parts.push(prefix + text);
+    }
+    return parts.join('\n\n');
+  },
+  tableText(t) {
+    const rows = [...t.querySelectorAll('tr')].map(tr =>
+      [...tr.children].map(c => c.textContent.trim().replace(/\|/g, '\\|'))
+    );
+    if (!rows.length) return '';
+    const line = (r) => '| ' + r.join(' | ') + ' |';
+    return [
+      line(rows[0]),
+      '| ' + rows[0].map(() => '---').join(' | ') + ' |',
+      ...rows.slice(1).map(line),
+    ].join('\n');
+  },
+  listText(l) {
+    const items = [...l.children]
+      .filter(c => c.tagName === 'LI')
+      .map(li => li.textContent.trim().replace(/\s*\n\s*/g, ' '));
+    return items
+      .map((t, i) => (l.tagName === 'OL' ? `${i + 1}. ` : '- ') + t)
+      .join('\n');
+  },
+  transcript() {
+    const blocks = [];
+    for (const q of document.querySelectorAll('.ask-q')) {
+      const qt = q.textContent.trim();
+      let a = q.nextElementSibling;
+      while (a && !a.classList.contains('ask-a')) a = a.nextElementSibling;
+      blocks.push(`> User: ${qt.replace(/\s*\n\s*/g, ' ')}\n\n${a ? this.answerText(a) : ''}`);
+    }
+    return blocks.join('\n\n---\n\n');
+  }
+};
+"#;
+
+fn hi_key(sym: &str) -> String {
+    format!("stock.hi.{sym}")
+}
+
+/// The saved highlight snippets for `sym`.
+fn hi_list(sym: &str) -> Vec<String> {
+    let Some(text) = crate::store::ls_get_key(&hi_key(sym)) else {
+        return Vec::new();
+    };
+    let json = js::get(&js::global(), "JSON");
+    let v = js::call(&json, "parse", &[JsValue::from_str(&text)]);
+    let Some(arr) = v.dyn_ref::<js_sys::Array>() else {
+        return Vec::new();
+    };
+    (0..arr.length()).filter_map(|i| arr.get(i).as_string()).collect()
+}
+
+fn hi_save(sym: &str, list: &[String]) {
+    let mut s = String::from("[");
+    for (i, x) in list.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "\"{}\"",
+            x.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+    s.push(']');
+    crate::store::ls_set_key(&hi_key(sym), &s);
+}
+
+/// Wire the highlighter: inject the script, then the delegated mouseup
+/// (wrap + save) and click (unwrap + forget) listeners.
+pub fn bind_highlight() {
+    let doc = js::document();
+    let script = js::call(&doc, "createElement", &[JsValue::from_str("script")]);
+    js::set_str(&script, "textContent", HI_JS);
+    let heads = js::call(&doc, "getElementsByTagName", &[JsValue::from_str("head")]);
+    let head = js::get(&heads, "0");
+    let _ = js::call(&head, "appendChild", &[script]);
+
+    let up = js::fn1(move |_ev: JsValue| {
+        let hi = js::get(&js::global(), "__stockHi");
+        if js::is_missing(&hi) {
+            return JsValue::UNDEFINED;
+        }
+        let text = js::call(&hi, "wrap", &[]).as_string().unwrap_or_default();
+        if text.trim().is_empty() {
+            return JsValue::UNDEFINED;
+        }
+        let sym = crate::store::selected();
+        if sym.is_empty() {
+            return JsValue::UNDEFINED;
+        }
+        let mut list = hi_list(&sym);
+        if !list.contains(&text) {
+            list.push(text);
+            hi_save(&sym, &list);
+        }
+        JsValue::UNDEFINED
+    });
+    let _ = js::call(&doc, "addEventListener", &[JsValue::from_str("mouseup"), up]);
+
+    let click = js::fn1(move |ev: JsValue| {
+        let target = js::get(&ev, "target");
+        let el = js::call(&target, "closest", &[JsValue::from_str(".hi")]);
+        if js::is_missing(&el) {
+            return JsValue::UNDEFINED;
+        }
+        let hi = js::call(&el, "getAttribute", &[JsValue::from_str("data-hi")])
+            .as_string()
+            .unwrap_or_default();
+        let hi = if hi.is_empty() {
+            js::get_str(&el, "textContent")
+        } else {
+            hi
+        };
+        let stock = js::get(&js::global(), "__stockHi");
+        if !js::is_missing(&stock) {
+            js::call(&stock, "unwrap", &[el]);
+        }
+        // a cross-node highlight is several spans; drop them all
+        if let Some(all) = js::query_all(".hi") {
+            let n = js::get_num(&all, "length") as usize;
+            for i in 0..n {
+                let s = js::get(&all, &i.to_string());
+                let sh = js::call(&s, "getAttribute", &[JsValue::from_str("data-hi")])
+                    .as_string()
+                    .unwrap_or_default();
+                if sh == hi {
+                    if !js::is_missing(&stock) {
+                        js::call(&stock, "unwrap", &[s]);
+                    }
+                }
+            }
+        }
+        let sym = crate::store::selected();
+        if !sym.is_empty() && !hi.is_empty() {
+            let mut list = hi_list(&sym);
+            // a tagged span names the whole snippet; an untagged one only
+            // part of it, so drop any snippet containing it
+            list.retain(|s| s != &hi && !s.contains(&hi));
+            hi_save(&sym, &list);
+        }
+        JsValue::UNDEFINED
+    });
+    let _ = js::call(&doc, "addEventListener", &[JsValue::from_str("click"), click]);
+}
+
+/// Re-wrap the saved snippets into freshly-rendered article/answer HTML.
+pub fn reapply_highlights() {
+    let sym = crate::store::selected();
+    if sym.is_empty() {
+        return;
+    }
+    let list = hi_list(&sym);
+    if list.is_empty() {
+        return;
+    }
+    let hi = js::get(&js::global(), "__stockHi");
+    if js::is_missing(&hi) {
+        return;
+    }
+    let refs: Vec<&str> = list.iter().map(|s| s.as_str()).collect();
+    let arr = js::array_of(&refs);
+    js::call(&hi, "reapply", &[arr.into()]);
 }
 
 /// One follow-up: the question joins the log, the prior turns ride along
@@ -730,6 +1003,7 @@ fn append_turn(kind: &str, text: &str, epoch: i64) {
             &[JsValue::from_str("beforeend"), JsValue::from_str(&html)],
         ),
     };
+    reapply_highlights();
     // keep the newest turn in view — the scroll container is the shared
     // .news-scroll (article + thread), not the log itself
     if let Some(sc) = js::query(".news-scroll") {
