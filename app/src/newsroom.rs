@@ -36,6 +36,9 @@ thread_local! {
     /// The delegated filing click handler, kept alive for the page's life.
     static FIL_HANDLERS: std::cell::RefCell<Vec<JsValue>> =
         std::cell::RefCell::new(Vec::new());
+    /// url → cached follow-up question count, for the rail's indicator.
+    static ASK_COUNTS: std::cell::RefCell<std::collections::HashMap<String, usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Attach the delegated headline click once. The listener lives on
@@ -140,7 +143,67 @@ pub fn load_headlines(sym: &str) {
         mark_active();
         maybe_autoopen();
         maybe_filings_on_selection();
+        fetch_ask_counts();
     });
+}
+
+/// Pull the per-article question counts and mark the rail rows that have
+/// a cached follow-up thread, so the reader can see where their questions
+/// live without clicking through every headline.
+fn fetch_ask_counts() {
+    rustex1_kit::api::get("/api/askcounts", None, |v| {
+        let cv = js::get(&v, "counts");
+        let Some(arr) = cv.dyn_ref::<js_sys::Array>() else {
+            return;
+        };
+        ASK_COUNTS.with(|c| c.borrow_mut().clear());
+        for i in 0..arr.length() {
+            let e = arr.get(i);
+            let url = js::get_str(&e, "url");
+            let n = js::get_num(&e, "n") as usize;
+            if !url.is_empty() && n > 0 {
+                ASK_COUNTS.with(|c| c.borrow_mut().insert(url, n));
+            }
+        }
+        mark_ask_counts();
+    });
+}
+
+/// Paint the indicator on each rail row from ASK_COUNTS: a chat icon +
+/// the question count, appended to the headline text. Rows with no cached
+/// thread get none.
+fn mark_ask_counts() {
+    let counts = ASK_COUNTS.with(|c| c.borrow().clone());
+    let Some(rows) = js::query_all(".news-row[data-url]") else {
+        return;
+    };
+    let n = js::get_num(&rows, "length") as usize;
+    for i in 0..n {
+        let row = js::get(&rows, &i.to_string());
+        let url = js::call(&row, "getAttribute", &[JsValue::from_str("data-url")])
+            .as_string()
+            .unwrap_or_default();
+        let cnt = counts.get(&url).copied().unwrap_or(0);
+        let Some(t) = js::query_within(&row, ".news-t") else {
+            continue;
+        };
+        // drop any stale indicator, then re-add when there are questions
+        if let Some(old) = js::query_within(&row, ".news-ask") {
+            let _ = js::call(&old, "remove", &[]);
+        }
+        if cnt > 0 {
+            let _ = js::call(
+                &t,
+                "insertAdjacentHTML",
+                &[
+                    JsValue::from_str("beforeend"),
+                    JsValue::from_str(&format!(
+                        "<span class=\"news-ask\"><i class=\"ph ph-chat-dots\"></i>{cnt}</span>"
+                    )),
+                ],
+            );
+        }
+    }
 }
 
 /// Lazy default: the first time the newsroom becomes visible with no
@@ -440,6 +503,10 @@ fn ask() {
         let answer = js::get_str(&v, "answer");
         if !answer.is_empty() {
             append_turn("a", &answer, 0);
+            // the rail's indicator for this article gains a question
+            let url = crate::store::news_url();
+            ASK_COUNTS.with(|c| *c.borrow_mut().entry(url).or_insert(0) += 1);
+            mark_ask_counts();
         } else {
             let err = js::get_str(&v, "error");
             let msg = if err.is_empty() {

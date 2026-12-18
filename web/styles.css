@@ -1226,3 +1226,18 @@ body {
   display: block;
   line-height: 1.35;
 }
+
+/* the "you asked here" indicator: chat icon + cached question count */
+.news-ask {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  color: var(--accent-2);
+  font-size: 11px;
+  vertical-align: middle;
+}
+
+.news-ask i {
+  font-size: 12px;
+}

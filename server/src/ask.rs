@@ -192,6 +192,34 @@ impl TurnCache {
             .ok()
         });
     }
+
+    /// (url, question count) for every cached thread within the TTL —
+    /// the headline rail's "you asked here" indicator.
+    pub fn counts(&self) -> Vec<(String, usize)> {
+        let cutoff = now_ms().saturating_sub(TTL_MS) as i64;
+        self.with_db(|c| {
+            let mut stmt = c
+                .prepare("SELECT url, turns FROM asklog WHERE fetched_ms >= ?1")
+                .ok()?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok()?;
+            let mut out = Vec::new();
+            for row in rows.flatten() {
+                let n = serde_json::from_str::<Value>(&row.1)
+                    .ok()
+                    .and_then(|v| v.as_array().map(|a| a.len()))
+                    .unwrap_or(0);
+                if n > 0 {
+                    out.push((row.0, n));
+                }
+            }
+            Some(out)
+        })
+        .unwrap_or_default()
+    }
 }
 
 fn open() -> rusqlite::Result<Connection> {
@@ -225,6 +253,19 @@ pub fn asklog(sessions: &Sessions, url: &str) -> Value {
         "turns": turns
             .iter()
             .map(|(q, a, t)| json!({ "q": q, "a": a, "t": t }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Question counts per article url, for the headline rail's indicator.
+pub fn counts(sessions: &Sessions) -> Value {
+    json!({
+        "ok": true,
+        "counts": sessions
+            .turns
+            .counts()
+            .into_iter()
+            .map(|(url, n)| json!({ "url": url, "n": n }))
             .collect::<Vec<_>>(),
     })
 }

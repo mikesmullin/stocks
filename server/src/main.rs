@@ -186,6 +186,7 @@ fn main() {
     let ask_room = Arc::clone(&article_cache);
     let ask_sessions = Arc::new(ask::Sessions::new());
     let ask_log_sessions = Arc::clone(&ask_sessions);
+    let ask_counts_sessions = Arc::clone(&ask_sessions);
     server = server.api("/api/ask", move |_state, req| {
         ask::handle(req, &ask_sessions, &ask_hub, &ask_news, &ask_meta, &ask_room)
     });
@@ -193,6 +194,10 @@ fn main() {
     server = server.api("/api/asklog", move |_state, req| {
         let url = req.param("url").unwrap_or_default();
         ask::asklog(&ask_log_sessions, &url)
+    });
+    // question counts per article, for the headline rail's indicator
+    server = server.api("/api/askcounts", move |_state, _req| {
+        ask::counts(&ask_counts_sessions)
     });
 
     if rebuild {
