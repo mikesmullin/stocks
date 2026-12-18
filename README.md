@@ -21,7 +21,7 @@ page swaps in the new build with state kept. No API keys, no accounts, no bill.
 
 ![Charts view: candlestick chart with volume, live quote sidebar and symbol info](images/chart.png)
 
-![Newsroom view: the article with its headline rail beside the quote sidebar](images/newsroom.png)
+![Newsroom view: the article and its takes beside the positive/negative factors and the headline rail](images/newsroom-factors.png)
 
 ![Newsroom view: the article with its headline rail, filings and a follow-up prompt beside the quote sidebar](images/newsroom-2.png)
 

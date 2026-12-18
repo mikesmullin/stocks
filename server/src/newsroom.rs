@@ -29,7 +29,7 @@ const MAX_HTML: usize = 300_000;
 const SYSTEM_PROMPT: &str = "\
 You are a news-article extractor. You are given one article URL, with its \
 headline for context. Your whole job: fetch the page, read it, and deliver \
-four things in exactly one final tool call:
+six things in exactly one final tool call:
 
 1. summary — a tweet-sized (~280 characters) markdown summary: who, what, \
 why, plus the one or two numbers that matter. No preamble.
@@ -47,11 +47,18 @@ thinking their own thought, as in: I keep telling myself this dip is the \
 entry, but my basis says otherwise.
 4. democrat — ONE sentence, same rules and same voice, through a \
 Democrat's eyes.
+5. positive_factors — a comma-separated list of events that benefit the \
+stock (tailwinds), each summarized in as few words as possible. Empty \
+when there is no article.
+6. negative_factors — a comma-separated list of events that impact the \
+stock (headwinds), each summarized in as few words as possible. Empty \
+when there is no article.
 
-Deliver all four in exactly one submit_article call; the tool call is your \
+Deliver all six in exactly one submit_article call; the tool call is your \
 answer, so never reply with prose. If the page carries no article prose \
 (a JavaScript shell, a login/paywall stub, a 404), submit empty strings \
-for summary and the takes, and text \"NO ARTICLE — <one short reason>\".";
+for summary, the takes and the factors, and text \"NO ARTICLE — <one \
+short reason>\".";
 
 #[derive(Default)]
 pub struct Cache {
@@ -72,13 +79,16 @@ impl Cache {
     }
 
     /// A cached article for `url`, if one is younger than the TTL.
-    /// (title, summary, text, republican, democrat)
-    pub fn get(&self, url: &str) -> Option<(String, String, String, String, String)> {
+    /// (title, summary, text, republican, democrat, positive, negative)
+    pub fn get(
+        &self,
+        url: &str,
+    ) -> Option<(String, String, String, String, String, String, String)> {
         let cutoff = now_ms().saturating_sub(TTL_MS) as i64;
         self.with_db(|c| {
             c.query_row(
-                "SELECT title, summary, text, republican, democrat FROM newsroom \
-                 WHERE url = ?1 AND fetched_ms >= ?2",
+                "SELECT title, summary, text, republican, democrat, positive, negative \
+                 FROM newsroom WHERE url = ?1 AND fetched_ms >= ?2",
                 params![url, cutoff],
                 |r| {
                     Ok((
@@ -87,6 +97,8 @@ impl Cache {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 },
             )
@@ -103,19 +115,26 @@ impl Cache {
         text: &str,
         republican: &str,
         democrat: &str,
+        positive: &str,
+        negative: &str,
     ) {
         let _ = self.with_db(|c| {
             c.execute(
-                "INSERT INTO newsroom (url, title, summary, text, republican, democrat, fetched_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO newsroom (url, title, summary, text, republican, democrat, positive, negative, fetched_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(url) DO UPDATE SET
                    title = excluded.title,
                    summary = excluded.summary,
                    text = excluded.text,
                    republican = excluded.republican,
                    democrat = excluded.democrat,
+                   positive = excluded.positive,
+                   negative = excluded.negative,
                    fetched_ms = excluded.fetched_ms",
-                params![url, title, summary, text, republican, democrat, now_ms() as i64],
+                params![
+                    url, title, summary, text, republican, democrat, positive, negative,
+                    now_ms() as i64
+                ],
             )
             .ok()
         });
@@ -135,11 +154,13 @@ fn open() -> rusqlite::Result<Connection> {
             text       TEXT NOT NULL,
             republican TEXT NOT NULL DEFAULT '',
             democrat   TEXT NOT NULL DEFAULT '',
+            positive   TEXT NOT NULL DEFAULT '',
+            negative   TEXT NOT NULL DEFAULT '',
             fetched_ms INTEGER NOT NULL
         )",
     )?;
     // older databases: add columns as they appear (no-ops once present)
-    for col in ["summary", "republican", "democrat"] {
+    for col in ["summary", "republican", "democrat", "positive", "negative"] {
         let _ = conn.execute(
             &format!("ALTER TABLE newsroom ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
             [],
@@ -157,18 +178,24 @@ pub fn handle(cache: &Cache, url: &str, title: &str) -> Value {
     if !valid_url(&url) {
         return json!({ "ok": false, "error": "not an http(s) url" });
     }
-    if let Some((title, summary, text, republican, democrat)) = cache.get(&url) {
+    if let Some((title, summary, text, republican, democrat, positive, negative)) =
+        cache.get(&url)
+    {
         return json!({
             "ok": true, "url": url, "title": title, "summary": summary,
-            "text": text, "republican": republican, "democrat": democrat, "cached": true,
+            "text": text, "republican": republican, "democrat": democrat,
+            "positive_factors": positive, "negative_factors": negative, "cached": true,
         });
     }
     match extract(&url, title) {
-        Ok((summary, text, republican, democrat)) => {
-            cache.put(&url, title, &summary, &text, &republican, &democrat);
+        Ok((summary, text, republican, democrat, positive, negative)) => {
+            cache.put(
+                &url, title, &summary, &text, &republican, &democrat, &positive, &negative,
+            );
             json!({
                 "ok": true, "url": url, "title": title, "summary": summary,
-                "text": text, "republican": republican, "democrat": democrat, "cached": false,
+                "text": text, "republican": republican, "democrat": democrat,
+                "positive_factors": positive, "negative_factors": negative, "cached": false,
             })
         }
         Err(e) => json!({ "ok": false, "url": url, "error": e }),
@@ -178,8 +205,8 @@ pub fn handle(cache: &Cache, url: &str, title: &str) -> Value {
 /// Build the extractor agent and run it. Two tools: `fetch` reads the
 /// page, `submit_article` delivers the result as structured output (the
 /// run ends on that call), so the answer arrives typed instead of as
-/// free prose. Returns (summary, text, republican, democrat).
-fn extract(url: &str, title: &str) -> Result<(String, String, String, String), String> {
+/// free prose. Returns (summary, text, republican, democrat, positive, negative).
+fn extract(url: &str, title: &str) -> Result<(String, String, String, String, String, String), String> {
     let mut agent = Agent::factory(Factory {
         model: Some("default".into()),
         system_prompt: Some(SYSTEM_PROMPT.into()),
@@ -229,12 +256,22 @@ fn extract(url: &str, title: &str) -> Result<(String, String, String, String), S
                     "type": "string",
                     "description": "One sentence, no label or prefix, in first-person-singular protagonist-narrator inner-monologue voice: the news through a Democrat's eyes. Empty when there is no article.",
                 },
+                "positive_factors": {
+                    "type": "string",
+                    "description": "Comma-separated list of events that benefit the stock (tailwinds), each summarized in as few words as possible. Empty when there is no article.",
+                },
+                "negative_factors": {
+                    "type": "string",
+                    "description": "Comma-separated list of events that impact the stock (headwinds), each summarized in as few words as possible. Empty when there is no article.",
+                },
             }),
             vec![
                 "summary".to_string(),
                 "text".to_string(),
                 "republican".to_string(),
                 "democrat".to_string(),
+                "positive_factors".to_string(),
+                "negative_factors".to_string(),
             ],
             move |args: &Value| {
                 *sink_tool.lock().unwrap() = Some(args.clone());
@@ -266,10 +303,19 @@ fn extract(url: &str, title: &str) -> Result<(String, String, String, String), S
                         field("text"),
                         field("republican"),
                         field("democrat"),
+                        field("positive_factors"),
+                        field("negative_factors"),
                     ))
                 }
                 // the model answered in prose instead of the tool: keep it
-                None => Ok((String::new(), p, String::new(), String::new())),
+                None => Ok((
+                    String::new(),
+                    p,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )),
             }
         }
         Err(e) => Err(e),

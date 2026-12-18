@@ -364,6 +364,61 @@ ol.news-fns li {
   border-left-color: var(--busy);
 }
 
+/* the summary/takes (left column) beside the tailwind/headwind lists
+   (right column); a single column when the agent returned no factors */
+.news-factors {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 18px;
+  align-items: start;
+  margin: 0 0 18px;
+}
+
+.news-factors-left,
+.news-factors-right {
+  min-width: 0;
+}
+
+/* the factor lists read as data, not prose: sans, not the article serif */
+.news-factors-right,
+.news-factors-right ul {
+  font-family: var(--sans);
+}
+
+/* the summary/takes fill the left column, not the 650px measure */
+.news-factors .news-summary,
+.news-factors .news-takes {
+  max-width: none;
+  margin-bottom: 12px;
+}
+
+.news-factors-right h4 {
+  margin: 0 0 6px;
+  font-size: 11px;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.news-factors-right ul {
+  margin: 0 0 14px;
+  padding-left: 16px;
+}
+
+.news-factors-right li {
+  margin-bottom: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.news-factors-pos li {
+  color: var(--ok);
+}
+
+.news-factors-neg li {
+  color: var(--err);
+}
+
 .news-side {
   flex: none;
   width: 280px;

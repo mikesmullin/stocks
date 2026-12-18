@@ -439,7 +439,7 @@ fn article_md(
     if article_url.is_empty() {
         return "_No article is open._".to_string();
     }
-    let Some((title, summary, text, _, _)) = room.get(article_url) else {
+    let Some((title, summary, text, _, _, _, _)) = room.get(article_url) else {
         return "_The open article is not in the cache._".to_string();
     };
     // the byline rides on the matching headline in the news feed

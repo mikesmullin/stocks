@@ -433,10 +433,22 @@ pub fn load(url: &str, title: &str) {
         let republican = js::get_str(&v, "republican");
         let democrat = js::get_str(&v, "democrat");
         let takes = takes_html(&republican, &democrat);
+        let positive = js::get_str(&v, "positive_factors");
+        let negative = js::get_str(&v, "negative_factors");
+        let factors = factors_html(&positive, &negative);
+        // the summary + takes sit in the left column, the factors in the
+        // right one — a single column when there are no factors
+        let grid = if factors.is_empty() {
+            format!("{sum}{takes}")
+        } else {
+            format!(
+                "<div class=\"news-factors\"><div class=\"news-factors-left\">{sum}{takes}</div>{factors}</div>"
+            )
+        };
         // the Source button points at the original publisher url; the feed
         // carries none for some items, and then there is no button
         set_html(&format!(
-            "{head}{sum}{takes}{}{}",
+            "{head}{grid}{}{}",
             render(&text),
             source_link(&crate::store::news_origin())
         ));
@@ -754,6 +766,38 @@ fn takes_html(republican: &str, democrat: &str) -> String {
         return String::new();
     }
     format!("<div class=\"news-takes\">{out}</div>")
+}
+
+/// The agent's tailwind/headwind lists, split on commas, as the right
+/// column of the summary grid. Empty string when there are none.
+fn factors_html(positive: &str, negative: &str) -> String {
+    let mut out = String::new();
+    for (cls, label, raw) in [("pos", "positives", positive), ("neg", "negatives", negative)] {
+        let items: Vec<String> = raw
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        out.push_str("<div class=\"news-factors-");
+        out.push_str(cls);
+        out.push_str("\"><h4>");
+        out.push_str(label);
+        out.push_str("</h4><ul>");
+        for it in &items {
+            out.push_str(&format!("<li>{}</li>", esc(it)));
+        }
+        out.push_str("</ul></div>");
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    let mut right = String::from("<div class=\"news-factors-right\">");
+    right.push_str(&out);
+    right.push_str("</div>");
+    right
 }
 
 /// (html, offset past the closing delimiter) for the span opening at `i`.
