@@ -283,10 +283,11 @@ fn side() -> Node {
         m("section").class("card side-card").kids(vec![
             m("div").class("pane-top").kids(vec![
                 m("div").class("card-title").kids(vec![
-                    // sun in the regular session, moon before or after it
+                    // sun in the regular session — the feed labels it
+                    // "market" — moon before or after it
                     m("i").bind(
                         "class",
-                        "$store.watchlist.session === '' || $store.watchlist.session === 'regular' ? 'ph ph-sun' : 'ph ph-moon'",
+                        "$store.watchlist.session === '' || $store.watchlist.session === 'market' || $store.watchlist.session === 'regular' ? 'ph ph-sun' : 'ph ph-moon'",
                     ),
                     m("span").child(lit("quotes")),
                     m("span").class("grow"),
