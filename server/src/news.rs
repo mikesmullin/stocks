@@ -18,7 +18,7 @@ use crate::logos;
 use crate::net;
 
 /// Headlines are fresh enough for a minute.
-const TTL_MS: u128 = 60_000;
+pub(crate) const TTL_MS: u128 = 60_000;
 const NEWS: &str = "https://news-mediator.tradingview.com/public/view/v1/symbol";
 /// The feed caps at 25; a watchlist glance wants a handful.
 const LIMIT: usize = 8;

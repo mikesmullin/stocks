@@ -189,7 +189,24 @@ fn news_card() -> Node {
                 m("b").child(lit("Newsroom")),
             ]),
             m("div").class("news-main").kids(vec![
-                m("div").class("news-body").attr("data-news", "").child(lit("")),
+                m("div").class("news-left").kids(vec![
+                    // one scroll container: the article and the follow-up
+                    // conversation share a single scrollbar
+                    m("div").class("news-scroll").kids(vec![
+                        m("div").class("news-body").attr("data-news", "").child(lit("")),
+                        m("div").class("ask-log").attr("data-ask-log", "").child(lit("")),
+                    ]),
+                    // the input stays pinned under the scroll area
+                    m("div").class("ask-area").kids(vec![
+                        m("input")
+                            .attr("type", "text")
+                            .class("ask-input")
+                            .attr("data-ask-input", "")
+                            .attr("placeholder", "Ask a follow-up question")
+                            .attr("autocomplete", "off")
+                            .attr("spellcheck", "false"),
+                    ]),
+                ]),
                 // the symbol's headlines, right-hand rail of the card
                 m("div").class("news-side").kids(vec![
                     m("div").class("news-side-head").child(lit("headlines")),

@@ -46,6 +46,7 @@ impl App for Stock {
         split::apply(store::split_px());
         newsroom::bind_headlines();
         newsroom::bind_filings();
+        newsroom::bind_ask();
         newsroom::load_headlines(&store::selected());
         newsroom::watch_visible();
         // a persisted sort applies to the rows as soon as they render,

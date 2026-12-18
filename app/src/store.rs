@@ -464,6 +464,33 @@ pub fn url_sym() -> String {
     String::new()
 }
 
+/// The `?h=` headline hash on the document URL ("" when absent) — the
+/// persisted selection, so a refresh keeps the open article.
+pub fn url_headline_hash() -> String {
+    let loc = js::get(&js::global(), "location");
+    let search = js::get_str(&loc, "search");
+    for pair in search.trim_start_matches('?').split('&') {
+        if let Some((key, val)) = pair.split_once('=') {
+            if key == "h" && !val.is_empty() {
+                return val.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// A short stable digest of an article url for the `?h=` querystring.
+/// FNV-1a, low 32 bits as 8 hex chars: the headline set is small (<10),
+/// so a collision never happens in practice.
+pub(crate) fn headline_hash(url: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in url.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (h & 0xffff_ffff) as u32)
+}
+
 /// At boot a `?s=` on the URL wins when it names a listed symbol.
 pub fn url_seed() {
     let want = url_sym();
@@ -482,11 +509,26 @@ pub fn url_seed() {
 pub fn persist(sym: &str) {
     let g = js::global();
     let loc = js::get(&g, "location");
-    let want = if sym.is_empty() {
-        String::new()
+    let mut want = String::new();
+    if !sym.is_empty() {
+        want.push_str(&format!("?s={sym}"));
+    }
+    // the open article rides along as &h=<hash> so a refresh keeps the
+    // selection; before an article is open (boot), keep whatever hash the
+    // URL already carries so it survives until it is re-opened
+    let article_hash = if !news_url().is_empty() {
+        headline_hash(&news_url())
     } else {
-        format!("?s={sym}")
+        url_headline_hash()
     };
+    if !article_hash.is_empty() {
+        if want.is_empty() {
+            want.push('?');
+        } else {
+            want.push('&');
+        }
+        want.push_str(&format!("h={article_hash}"));
+    }
     if js::get_str(&loc, "search") == want {
         return;
     }

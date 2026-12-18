@@ -18,7 +18,7 @@ use crate::logos;
 use crate::net;
 
 /// Metadata barely changes: cache a week.
-const TTL_MS: u128 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const TTL_MS: u128 = 7 * 24 * 60 * 60 * 1000;
 const PAGE: &str = "https://www.tradingview.com/symbols";
 
 #[derive(Default)]

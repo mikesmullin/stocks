@@ -234,13 +234,10 @@ body {
 }
 
 /* the prose sets its own measure; wrapping is the browser's job —
-   no <br>, no <pre>, no fixed line breaks */
+   no <br>, no <pre>, no fixed line breaks. It is content inside
+   .news-scroll now, so it does not scroll on its own. */
 .news-body {
-  flex: 1;
   min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
   padding: 2px 6px 24px 2px;
   /* the prose measure: paragraphs, byline and the source button all
      inherit this size */
@@ -413,6 +410,136 @@ body {
 .news-note .ph-spin {
   display: inline-block;
   animation: spin 0.9s linear infinite;
+}
+
+/* ── newsroom follow-up box ─────────────────────────────────────────── */
+
+/* the article column is now a stack: one scroll area (article + the
+   follow-up conversation share its scrollbar) with the input pinned under
+   it */
+.news-left {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.news-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ask-area {
+  flex: none;
+  border-top: 1px solid var(--line);
+  padding: 10px 6px 4px 2px;
+}
+
+/* the thread stacks inline after the article; no scrollbar of its own */
+.ask-log {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 6px 16px 2px;
+}
+
+.ask-log:empty {
+  display: none;
+}
+
+/* the user's question — a right-aligned bubble, distinct from the answer */
+.ask-q {
+  align-self: flex-end;
+  max-width: 85%;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+/* the asked-at, a next-sibling of the question bubble, right-aligned
+   under it */
+.ask-q-time {
+  align-self: flex-end;
+  margin-top: -6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* the agent's answer — prose, left-aligned, the article's voice */
+.ask-a {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text);
+}
+
+.ask-a p {
+  margin: 0 0 8px;
+}
+
+.ask-a p:last-child {
+  margin-bottom: 0;
+}
+
+.ask-a code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--panel-2);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.ask-a ul {
+  margin: 0 0 8px;
+  padding-left: 18px;
+}
+
+.ask-a li {
+  margin: 0 0 4px;
+}
+
+.ask-a li:last-child {
+  margin-bottom: 0;
+}
+
+.ask-pending {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ask-pending .ph {
+  margin-right: 6px;
+}
+
+.ask-err {
+  font-size: 12px;
+  color: var(--err);
+}
+
+.ask-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 14px;
+  color: var(--text);
+  outline: none;
+}
+
+.ask-input:focus {
+  border-color: var(--accent);
+}
+
+.ask-input::placeholder {
+  color: var(--muted);
 }
 
 .chart {

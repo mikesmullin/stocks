@@ -10,6 +10,7 @@
 //! and the background poller that keeps the cache fed from the TradingView
 //! socket feed.
 
+mod ask;
 mod candles;
 mod filings;
 mod logos;
@@ -171,6 +172,25 @@ fn main() {
         let url = req.param("url").unwrap_or_default();
         let title = req.param("title").unwrap_or_default();
         newsroom::handle(&ac, &url, &title)
+    });
+
+    // newsroom follow-ups: an agl agent whose primary tool is the
+    // operator's web-researcher (MCP stdio); the reply is the agent's prose.
+    // The agent is grounded in the live context (article, headlines, info,
+    // quote) pulled from the same caches the board renders from.
+    let ask_hub = Arc::clone(&hub);
+    let ask_news = Arc::clone(&news_cache);
+    let ask_meta = Arc::clone(&meta_cache);
+    let ask_room = Arc::clone(&article_cache);
+    let ask_sessions = Arc::new(ask::Sessions::new());
+    let ask_log_sessions = Arc::clone(&ask_sessions);
+    server = server.api("/api/ask", move |_state, req| {
+        ask::handle(req, &ask_sessions, &ask_hub, &ask_news, &ask_meta, &ask_room)
+    });
+    // the cached follow-up thread for one article, so a refresh re-renders it
+    server = server.api("/api/asklog", move |_state, req| {
+        let url = req.param("url").unwrap_or_default();
+        ask::asklog(&ask_log_sessions, &url)
     });
 
     if rebuild {

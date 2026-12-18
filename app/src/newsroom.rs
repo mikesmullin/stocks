@@ -167,9 +167,26 @@ fn maybe_autoopen() {
         return;
     }
     AUTO_OPENED.with(|f| f.set(true));
-    let first = js::get(&rows, "0");
+    // a persisted ?h= hash wins over the first headline: resolve it to its
+    // row (the headline set is short, so the match is cheap); fall back to
+    // the first headline when the hash names nothing on the rail
+    let want = crate::store::url_headline_hash();
+    let n = js::get_num(&rows, "length") as usize;
+    let mut target = js::get(&rows, "0");
+    if !want.is_empty() {
+        for i in 0..n {
+            let row = js::get(&rows, &i.to_string());
+            let u = js::call(&row, "getAttribute", &[JsValue::from_str("data-url")])
+                .as_string()
+                .unwrap_or_default();
+            if crate::store::headline_hash(&u) == want {
+                target = row;
+                break;
+            }
+        }
+    }
     let attr = |name: &str| -> String {
-        js::call(&first, "getAttribute", &[JsValue::from_str(name)])
+        js::call(&target, "getAttribute", &[JsValue::from_str(name)])
             .as_string()
             .unwrap_or_default()
     };
@@ -259,6 +276,11 @@ pub fn load(url: &str, title: &str) {
     // an article takes the pane back from any open filing
     FILING_URL.with(|f| *f.borrow_mut() = String::new());
     mark_filings_active();
+    // a new article resets the follow-up thread; the cached turns for this
+    // url (if any) are re-rendered below
+    if let Some(log) = js::query("[data-ask-log]") {
+        js::set(&log, "innerHTML", &JsValue::from_str(""));
+    }
     set_note(
         "<i class=\"ph ph-circle-notch ph-spin\"></i><i class=\"ph ph-robot\"></i>fetching article…",
     );
@@ -270,6 +292,36 @@ pub fn load(url: &str, title: &str) {
             &[JsValue::from_str(s)],
         ))
     };
+    // re-render the cached follow-up thread for this article, if any — a
+    // refresh lands back on the same conversation
+    let owned_url = url.to_string();
+    rustex1_kit::api::get(&format!("/api/asklog?url={}", enc(url)), None, move |v| {
+        if WANTED.with(|w| *w.borrow() != owned_url) {
+            return;
+        }
+        let Some(log) = js::query("[data-ask-log]") else {
+            return;
+        };
+        let turns = js::get(&v, "turns");
+        let Some(arr) = turns.dyn_ref::<js_sys::Array>() else {
+            return;
+        };
+        let mut html = String::new();
+        for i in 0..arr.length() {
+            let t = arr.get(i);
+            let q = js::get_str(&t, "q");
+            let a = js::get_str(&t, "a");
+            let epoch = js::get_num(&t, "t") as i64;
+            let when = if epoch > 0 {
+                format!("<div class=\"ask-q-time\">{}</div>", ago(epoch))
+            } else {
+                String::new()
+            };
+            html.push_str(&format!("<div class=\"ask-q\">{}</div>{when}", esc(&q)));
+            html.push_str(&format!("<div class=\"ask-a\">{}</div>", md_paragraphs(&a)));
+        }
+        js::set(&log, "innerHTML", &JsValue::from_str(&html));
+    });
     let mut path = format!("/api/newsroom?url={}", enc(url));
     if !title.is_empty() {
         path.push_str(&format!("&title={}", enc(title)));
@@ -328,6 +380,123 @@ pub fn load(url: &str, title: &str) {
     });
 }
 
+// ── follow-up questions ────────────────────────────────────────────────────
+//
+// The input under the article sends the question to `/api/ask`, where an
+// agl agent answers it — its primary tool being the operator's
+// web-researcher. Answers stack in the log above the input; the completed
+// turns ride along with the next question as context.
+
+/// Attach the delegated Enter handler once. The listener lives on
+/// `document`, so it survives every repaint and route swap.
+pub fn bind_ask() {
+    let handler = js::fn1(move |ev: JsValue| {
+        if js::get_str(&ev, "key") != "Enter" {
+            return JsValue::UNDEFINED;
+        }
+        let target = js::get(&ev, "target");
+        if !js::get(&target, "closest").is_function() {
+            return JsValue::UNDEFINED;
+        }
+        let input = js::call(&target, "closest", &[JsValue::from_str("[data-ask-input]")]);
+        if js::is_missing(&input) {
+            return JsValue::UNDEFINED;
+        }
+        let _ = js::call(&ev, "preventDefault", &[]);
+        ask();
+        JsValue::UNDEFINED
+    });
+    let _ = js::call(
+        &js::document(),
+        "addEventListener",
+        &[JsValue::from_str("keydown"), handler],
+    );
+}
+
+/// One follow-up: the question joins the log, the prior turns ride along
+/// as context, and the agent's answer lands above the input when it comes
+/// back.
+fn ask() {
+    let Some(input) = js::query("[data-ask-input]") else {
+        return;
+    };
+    let question = js::get_str(&input, "value");
+    let question = question.trim().to_string();
+    if question.is_empty() {
+        return;
+    }
+    js::set(&input, "value", &JsValue::from_str(""));
+    append_turn("q", &question, now_epoch());
+    append_turn("pending", "", 0);
+    let payload = js::new_object();
+    js::set(&payload, "question", &JsValue::from_str(&question));
+    // the agent is grounded in what the reader is looking at: the symbol
+    // and the open article's url (the server pulls the rest from its caches);
+    // the session keys the retained-history agent the question appends to
+    js::set(&payload, "symbol", &JsValue::from_str(&crate::store::selected()));
+    js::set(&payload, "article_url", &JsValue::from_str(&crate::store::news_url()));
+    rustex1_kit::api::post_json("/api/ask", &payload, move |v| {
+        remove_pending();
+        let answer = js::get_str(&v, "answer");
+        if !answer.is_empty() {
+            append_turn("a", &answer, 0);
+        } else {
+            let err = js::get_str(&v, "error");
+            let msg = if err.is_empty() {
+                "no answer came back".to_string()
+            } else {
+                err
+            };
+            append_turn("err", &msg, 0);
+        }
+    });
+}
+
+/// One turn in the ask log: `q` the user's question (with its asked-at
+/// relative time, right-aligned under it), `a` the agent's markdown
+/// answer, `pending` the researching indicator, anything else an error
+/// note. `epoch` is the question's asked-at (seconds); 0 hides the time.
+fn append_turn(kind: &str, text: &str, epoch: i64) {
+    let Some(log) = js::query("[data-ask-log]") else {
+        return;
+    };
+    let html = match kind {
+        "q" => {
+            let when = if epoch > 0 {
+                format!("<div class=\"ask-q-time\">{}</div>", ago(epoch))
+            } else {
+                String::new()
+            };
+            format!("<div class=\"ask-q\">{}</div>{when}", esc(text))
+        }
+        "a" => format!("<div class=\"ask-a\">{}</div>", md_paragraphs(text)),
+        "pending" => "<div class=\"ask-pending\"><i class=\"ph ph-circle-notch ph-spin\"></i>researching…</div>".to_string(),
+        _ => format!("<div class=\"ask-err\">{}</div>", esc(text)),
+    };
+    let _ = js::call(
+        &log,
+        "insertAdjacentHTML",
+        &[JsValue::from_str("beforeend"), JsValue::from_str(&html)],
+    );
+    // keep the newest turn in view — the scroll container is the shared
+    // .news-scroll (article + thread), not the log itself
+    if let Some(sc) = js::query(".news-scroll") {
+        let sh = js::get_num(&sc, "scrollHeight");
+        js::set(&sc, "scrollTop", &JsValue::from_f64(sh));
+    }
+}
+
+fn remove_pending() {
+    if let Some(el) = js::query(".ask-pending") {
+        let _ = js::call(&el, "remove", &[]);
+    }
+}
+
+/// Current wall-clock seconds, for a live turn's asked-at.
+fn now_epoch() -> i64 {
+    (js_sys::Date::new_0().get_time() / 1000.0) as i64
+}
+
 /// The article text as paragraphs: blank lines separate paragraphs; newlines
 /// inside a paragraph become spaces so the 650px measure word-wraps them.
 /// Everything is escaped — the model's output is text, never markup.
@@ -360,6 +529,19 @@ fn render(text: &str) -> String {
 /// inline `code`, **bold**, *italic* and [links](url). Everything the
 /// model said is escaped before it reaches the DOM.
 fn summary_html(md: &str) -> String {
+    let out = md_paragraphs(md);
+    if out.is_empty() {
+        return String::new();
+    }
+    format!("<div class=\"news-summary\">{out}</div>")
+}
+
+/// Markdown → `<p>` blocks: blank lines separate paragraphs, single
+/// newlines inside a paragraph become `<br>`, inline markdown resolves.
+/// Consecutive `- `/`* ` lines group into a `<ul>` (research answers lean
+/// on bullets; the article summary never has any).
+fn md_paragraphs(md: &str) -> String {
+    let is_item = |l: &str| l.starts_with("- ") || l.starts_with("* ");
     let mut out = String::new();
     for para in md.split("\n\n") {
         let lines: Vec<&str> = para
@@ -370,17 +552,38 @@ fn summary_html(md: &str) -> String {
         if lines.is_empty() {
             continue;
         }
-        let body = lines
-            .iter()
-            .map(|l| md_inline(l))
-            .collect::<Vec<_>>()
-            .join("<br>");
-        out.push_str(&format!("<p>{body}</p>"));
+        let mut i = 0;
+        let mut para_lines: Vec<&str> = Vec::new();
+        while i < lines.len() {
+            if is_item(lines[i]) {
+                if !para_lines.is_empty() {
+                    out.push_str(&format!("<p>{}</p>", join_inline(&para_lines)));
+                    para_lines.clear();
+                }
+                let mut items = String::new();
+                while i < lines.len() && is_item(lines[i]) {
+                    items.push_str(&format!("<li>{}</li>", md_inline(&lines[i][2..])));
+                    i += 1;
+                }
+                out.push_str(&format!("<ul>{items}</ul>"));
+            } else {
+                para_lines.push(lines[i]);
+                i += 1;
+            }
+        }
+        if !para_lines.is_empty() {
+            out.push_str(&format!("<p>{}</p>", join_inline(&para_lines)));
+        }
     }
-    if out.is_empty() {
-        return String::new();
-    }
-    format!("<div class=\"news-summary\">{out}</div>")
+    out
+}
+
+fn join_inline(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|l| md_inline(l))
+        .collect::<Vec<_>>()
+        .join("<br>")
 }
 
 /// Inline markdown: the earliest opening delimiter wins, so *em* and

@@ -312,7 +312,7 @@ fn fetch_tool(args: &Value) -> Result<String, String> {
 /// The local model endpoint (aigw on :1234) serves a certificate from the
 /// home private CA; the agl client trusts webpki roots only, so hand it the
 /// CA bundle. `STOCK_AGL_CA` overrides the search.
-fn ca_file() -> Option<String> {
+pub(crate) fn ca_file() -> Option<String> {
     if let Ok(p) = std::env::var("STOCK_AGL_CA") {
         if !p.trim().is_empty() {
             return Some(p);
