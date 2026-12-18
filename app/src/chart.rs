@@ -34,30 +34,36 @@ pub const PERIODS: &[Period] = &[
     Period { key: "All", range: "all", interval: "1M" },
 ];
 
-const PERIOD_LS_KEY: &str = "stock.chartPeriod";
+const PERIOD_LS_PREFIX: &str = "stock.chartPeriod.";
+const VIEW_LS_PREFIX: &str = "stock.chartView.";
 /// The default selection when nothing is persisted: the 3M button.
 const DEFAULT_PERIOD: &str = "3M";
 
-/// The persisted period key (the default 3M when nothing is persisted).
-pub fn period_key() -> String {
-    crate::store::ls_get_key(PERIOD_LS_KEY)
+fn period_ls_key(sym: &str) -> String {
+    format!("{PERIOD_LS_PREFIX}{sym}")
+}
+fn view_ls_key(sym: &str) -> String {
+    format!("{VIEW_LS_PREFIX}{sym}")
+}
+
+/// The persisted period key for `sym` (the default 3M when nothing is).
+pub fn period_key_for(sym: &str) -> String {
+    crate::store::ls_get_key(&period_ls_key(sym))
         .filter(|k| !k.is_empty())
         .unwrap_or_else(|| DEFAULT_PERIOD.to_string())
 }
 
-/// (range, interval) for the current selection.
-pub fn current_period() -> (String, String) {
-    let key = period_key();
+/// (range, interval) for `sym`'s persisted period.
+pub fn current_period_for(sym: &str) -> (String, String) {
+    let key = period_key_for(sym);
     match PERIODS.iter().find(|p| p.key == key) {
         Some(p) => (p.range.to_string(), p.interval.to_string()),
         None => ("3mo".to_string(), "1h".to_string()),
     }
 }
 
-/// Persist a period choice, repaint the active button, and reload
-/// the chart for the selected symbol at the new period.
-pub fn set_period(key: &str) {
-    crate::store::ls_set_key(PERIOD_LS_KEY, key);
+/// Repaint the period buttons so `key` is the active one.
+fn repaint_period_buttons(key: &str) {
     if let Some(rows) = js::query_all(".period-btn") {
         let n = js::get_num(&rows, "length") as usize;
         for i in 0..n {
@@ -69,7 +75,46 @@ pub fn set_period(key: &str) {
             js::set_attr(&btn, "class", cls);
         }
     }
-    load(&crate::store::selected());
+}
+
+/// Persist a period choice for the selected symbol, repaint the active
+/// button, and reload the chart at the new period.
+pub fn set_period(key: &str) {
+    let sym = crate::store::selected();
+    crate::store::ls_set_key(&period_ls_key(&sym), key);
+    repaint_period_buttons(key);
+    load(&sym);
+}
+
+/// Store the charted symbol's view (zoom/pan) so a reload restores it.
+fn persist_view() {
+    let sym = title_sym();
+    if sym.is_empty() {
+        return;
+    }
+    if let Some(v) = VIEW.with(|x| *x.borrow()) {
+        crate::store::ls_set_key(
+            &view_ls_key(&sym),
+            &format!("{},{},{},{}", v.offset, v.count, v.plo, v.phi),
+        );
+    }
+}
+
+/// Restore `sym`'s persisted view (clamped to the candles), or the full
+/// view when nothing is persisted.
+fn restore_view(cs: &[Candle], sym: &str) -> View {
+    PRICE_AUTO.with(|a| a.set(true));
+    if let Some(text) = crate::store::ls_get_key(&view_ls_key(sym)) {
+        let mut it = text.split(',').filter_map(|s| s.parse::<f64>().ok());
+        if let (Some(offset), Some(count), Some(plo), Some(phi)) =
+            (it.next(), it.next(), it.next(), it.next())
+        {
+            let v = apply_auto_price(cs, clamp_view(&View { offset, count, plo, phi }, cs.len()));
+            set_view(v);
+            return v;
+        }
+    }
+    reset_view(cs)
 }
 
 #[derive(Clone)]
@@ -306,9 +351,10 @@ pub fn load(sym: &str) {
     TICKED.with(|t| t.set(f64::NAN));
     set_title(&name_of(sym).unwrap_or_else(|| sym.to_string()));
     crate::logo::ensure_title(sym);
+    repaint_period_buttons(&period_key_for(sym));
     set_html("<p class=\"muted chart-note\">loading candles…</p>");
 
-    let (p_range, p_interval) = current_period();
+    let (p_range, p_interval) = current_period_for(sym);
     let path = format!("/api/candles?symbol={sym}&range={p_range}&interval={p_interval}");
     let owned = sym.to_string();
     rustex1_kit::api::get(&path, None, move |v| {
@@ -341,7 +387,7 @@ pub fn load(sym: &str) {
         }
         let demo = js::flag(&v, "demo", false);
         load_lines(sym);
-        let view = reset_view(&cs);
+        let view = restore_view(&cs, sym);
         let svg = build_svg(&cs, view);
         let html = if demo {
             format!("<p class=\"feederr warn\">{err}</p>{svg}")
@@ -1310,6 +1356,8 @@ fn pan_up(_ev: &JsValue) {
         // a dragged line: persist the moved points
         persist_lines();
     }
+    // a pan/zoom that moved the view: persist it for this symbol
+    persist_view();
 }
 
 /// Translate the dragged line by the grab-to-cursor delta (viewBox px),
@@ -1524,6 +1572,7 @@ fn on_wheel(ev: &JsValue) {
     }
     let v = apply_auto_price(&plot.cs, clamp_view(&v, n));
     set_view(v);
+    persist_view();
     repaint();
 }
 
