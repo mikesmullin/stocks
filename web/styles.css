@@ -490,10 +490,23 @@ ol.news-fns li {
 .filing-frame {
   display: block;
   width: 100%;
-  height: 100%;
   border: 0;
   border-radius: 4px;
   background: #fff;
+}
+
+/* the pane is a definite-height flex column only while it holds the
+   filing frame, so the frame's flex:1 resolves to the full pane height
+   (height:100% on the frame alone can't resolve against an auto pane) */
+.news-body:has(> .filing-frame) {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.news-body:has(> .filing-frame) > .filing-frame {
+  flex: 1;
+  min-height: 0;
 }
 
 .news-empty {
