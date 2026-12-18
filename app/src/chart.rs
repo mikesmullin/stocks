@@ -189,6 +189,12 @@ pub fn load(sym: &str) {
             })
         });
         bind_crosshair();
+        // fold the latest known quote into the last candle right away —
+        // the next SSE tick would do it within a second, but the chart
+        // should not paint a stale last candle in the meantime
+        if let Some(price) = crate::sse::latest_price(sym) {
+            tick_last(sym, price);
+        }
         // which source served this chart (tradingview / cache / demo)
         if let Some(el) = js::query("[data-chart-source]") {
             js::set_text(&el, &js::get_str(&v, "source"));

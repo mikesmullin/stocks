@@ -45,6 +45,7 @@ thread_local! {
     /// column sort needs them and quote values never enter the store, so
     /// they live here, next to the row-handle cache.
     static VALS: RefCell<HashMap<String, (f64, f64, f64)>> = RefCell::new(HashMap::new());
+
     /// The MutationObserver re-asserting the sort on row re-renders, kept
     /// alive so the wasm closure behind it survives.
     static ROWS_OBS: RefCell<Vec<JsValue>> = RefCell::new(Vec::new());
@@ -143,6 +144,13 @@ fn open() {
 
     // the next boot closes whatever this instance opened
     js::set(&js::global(), "__STOCK_ES__", &es_js);
+}
+
+/// The latest price the feed carried for `sym`, if any — the chart uses
+/// this to fold the live quote into its last candle the moment it paints,
+/// instead of waiting for the next SSE frame.
+pub fn latest_price(sym: &str) -> Option<f64> {
+    VALS.with(|v| v.borrow().get(sym).map(|t| t.0))
 }
 
 /// One SSE payload → a handful of direct DOM writes. No store writes.
