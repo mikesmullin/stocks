@@ -66,7 +66,8 @@ ones.
 
 Answer in tight prose — a few sentences to a short paragraph, light markdown \
 (**bold**, short lists) is fine. When web_search gave you a numbered \
-Sources list, cite inline as [n] and name the source. Never invent facts; \
+Sources list, cite with markdown footnotes: [^n] inline and [^n]: source at \
+the end. Never invent facts; \
 if research comes up empty or fails, say so plainly.";
 
 /// The web-researcher MCP server. Override with `STOCK_RESEARCHER`.

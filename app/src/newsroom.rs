@@ -564,28 +564,14 @@ fn now_epoch() -> i64 {
     (js_sys::Date::new_0().get_time() / 1000.0) as i64
 }
 
-/// The article text as paragraphs: blank lines separate paragraphs; newlines
-/// inside a paragraph become spaces so the 650px measure word-wraps them.
-/// Everything is escaped — the model's output is text, never markup.
+/// The article text as markdown blocks: headings, `- `/`* ` bullets, `1. `
+/// ordered lists and paragraphs; newlines inside a paragraph become spaces
+/// so the 650px measure word-wraps them. Inline markdown (**bold**, *em*,
+/// `code`, [links](url)) resolves; a bare `[1]` citation stays literal.
 fn render(text: &str) -> String {
-    let mut out = String::new();
-    for para in text.split("\n\n") {
-        let words: Vec<&str> = para
-            .split_whitespace()
-            .filter(|w| !w.is_empty())
-            .collect();
-        if words.is_empty() {
-            continue;
-        }
-        let body = words
-            .iter()
-            .map(|w| esc(w))
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.push_str(&format!("<p>{body}</p>"));
-    }
+    let out = md_blocks(text, false);
     if out.is_empty() {
-        out.push_str("<p class=\"muted\">(the article came back empty)</p>");
+        return "<p class=\"muted\">(the article came back empty)</p>".to_string();
     }
     out
 }
@@ -607,9 +593,31 @@ fn summary_html(md: &str) -> String {
 /// newlines inside a paragraph become `<br>`, inline markdown resolves.
 /// Consecutive `- `/`* ` lines group into a `<ul>` (research answers lean
 /// on bullets; the article summary never has any).
-fn md_paragraphs(md: &str) -> String {
-    let is_item = |l: &str| l.starts_with("- ") || l.starts_with("* ");
+/// Markdown → block HTML. `br` picks how single newlines inside a paragraph
+/// join: `<br>` (summary/answers) or a space (article body, which word-wraps
+/// at the measure). `#`..`######` headings, `- `/`* ` bullets and `1. `
+/// ordered lists become their block elements; other lines are paragraphs
+/// with inline markdown resolved.
+fn md_blocks(md: &str, br: bool) -> String {
+    let is_bullet = |l: &str| l.starts_with("- ") || l.starts_with("* ");
+    let is_ol = |l: &str| {
+        let d = l.chars().take_while(|c| c.is_ascii_digit()).count();
+        d > 0 && l[d..].starts_with(". ")
+    };
+    let hashes = |l: &str| l.chars().take_while(|c| *c == '#').count();
+    let is_heading = |l: &str| {
+        let h = hashes(l);
+        (1..=6).contains(&h) && l[h..].starts_with(' ')
+    };
+    let join = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|l| md_inline(l))
+            .collect::<Vec<_>>()
+            .join(if br { "<br>" } else { " " })
+    };
     let mut out = String::new();
+    let mut fns: Vec<(String, String)> = Vec::new();
     for para in md.split("\n\n") {
         let lines: Vec<&str> = para
             .split('\n')
@@ -622,35 +630,64 @@ fn md_paragraphs(md: &str) -> String {
         let mut i = 0;
         let mut para_lines: Vec<&str> = Vec::new();
         while i < lines.len() {
-            if is_item(lines[i]) {
+            let l = lines[i];
+            if l.starts_with("[^") && l.contains("]: ") {
+                // [^n]: source — a footnote definition, collected for the end
+                let idx = l.find("]: ").unwrap_or(0);
+                fns.push((l[2..idx].to_string(), l[idx + 3..].trim().to_string()));
+                i += 1;
+            } else if is_heading(l) {
                 if !para_lines.is_empty() {
-                    out.push_str(&format!("<p>{}</p>", join_inline(&para_lines)));
+                    out.push_str(&format!("<p>{}</p>", join(&para_lines)));
+                    para_lines.clear();
+                }
+                let h = hashes(l);
+                out.push_str(&format!("<h{h}>{}</h{h}>", md_inline(l[h + 1..].trim())));
+                i += 1;
+            } else if is_bullet(l) {
+                if !para_lines.is_empty() {
+                    out.push_str(&format!("<p>{}</p>", join(&para_lines)));
                     para_lines.clear();
                 }
                 let mut items = String::new();
-                while i < lines.len() && is_item(lines[i]) {
+                while i < lines.len() && is_bullet(lines[i]) {
                     items.push_str(&format!("<li>{}</li>", md_inline(&lines[i][2..])));
                     i += 1;
                 }
                 out.push_str(&format!("<ul>{items}</ul>"));
+            } else if is_ol(l) {
+                if !para_lines.is_empty() {
+                    out.push_str(&format!("<p>{}</p>", join(&para_lines)));
+                    para_lines.clear();
+                }
+                let mut items = String::new();
+                while i < lines.len() && is_ol(lines[i]) {
+                    let d = lines[i].chars().take_while(|c| c.is_ascii_digit()).count();
+                    items.push_str(&format!("<li>{}</li>", md_inline(&lines[i][d + 2..])));
+                    i += 1;
+                }
+                out.push_str(&format!("<ol>{items}</ol>"));
             } else {
-                para_lines.push(lines[i]);
+                para_lines.push(l);
                 i += 1;
             }
         }
         if !para_lines.is_empty() {
-            out.push_str(&format!("<p>{}</p>", join_inline(&para_lines)));
+            out.push_str(&format!("<p>{}</p>", join(&para_lines)));
         }
+    }
+    if !fns.is_empty() {
+        let mut items = String::new();
+        for (id, text) in &fns {
+            items.push_str(&format!("<li id=\"fn-{}\">{}</li>", esc(id), md_inline(text)));
+        }
+        out.push_str(&format!("<ol class=\"news-fns\">{items}</ol>"));
     }
     out
 }
 
-fn join_inline(lines: &[&str]) -> String {
-    lines
-        .iter()
-        .map(|l| md_inline(l))
-        .collect::<Vec<_>>()
-        .join("<br>")
+fn md_paragraphs(md: &str) -> String {
+    md_blocks(md, true)
 }
 
 /// Inline markdown: the earliest opening delimiter wins, so *em* and
@@ -663,12 +700,22 @@ fn md_inline(s: &str) -> String {
         let bold = rest.find("**");
         // a lone * (not part of a **) starts an emphasis span
         let italic = rest.find('*').filter(|i| rest.as_bytes().get(i + 1) != Some(&b'*'));
-        let link = rest.find('[');
+        // a bare `[` (a [1] citation) is not a link unless a `](` follows
+        let link = rest.find('[').filter(|&i| rest[i..].contains("]("));
+        // [^n] is a footnote reference, not a link
+        let fnote = rest.find("[^");
+        // a bare http(s):// url autolinks (GitHub style)
+        let bare = [rest.find("http://"), rest.find("https://")]
+            .into_iter()
+            .flatten()
+            .min();
         let Some((i, kind)) = [
             code.map(|i| (i, 0u8)),
             bold.map(|i| (i, 1)),
             italic.map(|i| (i, 2)),
             link.map(|i| (i, 3)),
+            fnote.map(|i| (i, 4)),
+            bare.map(|i| (i, 5)),
         ]
         .into_iter()
         .flatten()
@@ -730,7 +777,7 @@ fn span(rest: &str, i: usize, kind: u8) -> Option<(String, usize)> {
             let j = rest[i + 1..].find('*')?;
             Some((format!("<em>{}</em>", esc(&rest[i + 1..i + 1 + j])), i + 2 + j))
         }
-        _ => {
+        3 => {
             // [text](url)
             let k = rest[i..].find("](")?;
             let u = i + k + 2;
@@ -751,6 +798,37 @@ fn span(rest: &str, i: usize, kind: u8) -> Option<(String, usize)> {
             };
             Some((html, u + e + 1))
         }
+        4 => {
+            // [^n] -> superscript link to the footnote list
+            let j = rest[i + 2..].find(']')?;
+            let n = &rest[i + 2..i + 2 + j];
+            Some((
+                format!(
+                    "<sup class=\"news-fn\"><a href=\"#fn-{}\">[{}]</a></sup>",
+                    esc(n),
+                    esc(n)
+                ),
+                i + 3 + j,
+            ))
+        }
+        5 => {
+            // bare url -> autolink; stop at whitespace, trim trailing punct
+            let end = rest[i..]
+                .find(char::is_whitespace)
+                .map_or(rest.len(), |k| i + k);
+            let url = rest[i..end].trim_end_matches(|c| {
+                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
+            });
+            Some((
+                format!(
+                    "<a href=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
+                    esc(url),
+                    esc(url)
+                ),
+                i + url.len(),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -1024,5 +1102,59 @@ fn maybe_filings() {
 fn maybe_filings_on_selection() {
     if mjs::router_uri() == "/news" {
         maybe_filings();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headings_lists_and_citations() {
+        let md = "### Sources\n1. Investing.com — rally\n2. TechCrunch — crash\n\nSee **bold** and [1] cite.";
+        let html = md_blocks(md, false);
+        assert!(html.contains("<h3>Sources</h3>"), "{html}");
+        assert!(
+            html.contains("<ol><li>Investing.com — rally</li><li>TechCrunch — crash</li></ol>"),
+            "{html}"
+        );
+        assert!(html.contains("<strong>bold</strong>"), "{html}");
+        assert!(html.contains("[1]"), "{html}");
+        assert!(!html.contains("###"), "{html}");
+    }
+
+    #[test]
+    fn footnotes() {
+        let md = "Rally [^1] driven.\n\n[^1]: Investing.com — rally";
+        let html = md_blocks(md, false);
+        assert!(
+            html.contains("<sup class=\"news-fn\"><a href=\"#fn-1\">[1]</a></sup>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<ol class=\"news-fns\"><li id=\"fn-1\">Investing.com — rally</li></ol>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn autolink() {
+        let html = md_inline("see https://example.com/a-b. done");
+        assert!(
+            html.contains(
+                "<a href=\"https://example.com/a-b\" target=\"_blank\" rel=\"noopener\">https://example.com/a-b</a>"
+            ),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn autolink_at_end() {
+        // a url with no trailing whitespace used to slice out of bounds
+        let html = md_inline("src https://example.com/x");
+        assert!(
+            html.contains("<a href=\"https://example.com/x\" target=\"_blank\" rel=\"noopener\">https://example.com/x</a>"),
+            "{html}"
+        );
     }
 }

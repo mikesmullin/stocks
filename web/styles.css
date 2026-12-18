@@ -258,6 +258,58 @@ body {
   font-size: 19px;
 }
 
+/* markdown section headings + lists inside the prose */
+.news-body h1,
+.news-body h2,
+.news-body h3,
+.news-body h4,
+.news-body h5,
+.news-body h6 {
+  margin: 1.25em 0 0.5em;
+  max-width: 650px;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.1px;
+  color: var(--text);
+}
+
+.news-body ol,
+.news-body ul {
+  margin: 0 0 1.15em;
+  max-width: 650px;
+  padding-left: 24px;
+  font-family: Georgia, "Times New Roman", Times, serif;
+  line-height: 1.7;
+  color: var(--text);
+}
+
+.news-body li {
+  margin: 0.25em 0;
+}
+
+/* footnote references + the footnote list they resolve to — the list
+   lives in the ask log, the refs in the body or the answer */
+sup.news-fn {
+  font-size: 0.7em;
+  line-height: 0;
+}
+
+sup.news-fn a {
+  color: var(--accent-2);
+  text-decoration: none;
+}
+
+ol.news-fns {
+  margin-top: 1.2em;
+  padding-left: 1.2em;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+ol.news-fns li {
+  margin: 0.3em 0;
+}
+
 /* the agent's markdown summary, between headline and prose */
 .news-summary {
   max-width: 650px;
