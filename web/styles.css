@@ -596,6 +596,48 @@ ol.news-fns li {
   padding: 10px 6px 4px 2px;
 }
 
+/* the copy-whole-conversation affordance, above the input */
+.ask-copy-row {
+  display: flex;
+  justify-content: flex-start;
+  margin-bottom: 4px;
+}
+
+.ask-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.ask-copy:hover {
+  color: var(--accent-2);
+  border-color: var(--accent-2);
+}
+
+/* the copy confirmation: green check + a brief pop */
+.ask-copy.copied {
+  color: var(--ok);
+  border-color: var(--ok);
+  animation: ask-copied-pop 0.3s ease;
+}
+
+@keyframes ask-copied-pop {
+  0% {
+    opacity: 0.25;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
 /* the thread stacks inline after the article; no scrollbar of its own */
 .ask-log {
   display: flex;
@@ -610,6 +652,7 @@ ol.news-fns li {
 
 /* the user's question — a right-aligned bubble, distinct from the answer */
 .ask-q {
+  position: relative;
   align-self: flex-end;
   max-width: 85%;
   background: var(--panel-2);
@@ -628,6 +671,34 @@ ol.news-fns li {
   margin-top: -6px;
   font-size: 11px;
   color: var(--muted);
+}
+
+/* the hover-revealed delete affordance, left of the question bubble */
+.ask-del {
+  position: absolute;
+  right: 100%;
+  top: 2px;
+  margin-right: 6px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.ask-q:hover .ask-del {
+  display: inline-flex;
+}
+
+.ask-del:hover {
+  color: var(--err);
+  border-color: var(--err);
 }
 
 /* the agent's answer — prose, left-aligned, the article's voice */

@@ -97,6 +97,13 @@ impl Sessions {
             turns: TurnCache::new(),
         }
     }
+
+    /// Forget a thread's agent — the next question starts a fresh context
+    /// window — and drop one cached turn.
+    pub fn drop_turn(&self, url: &str, idx: usize) {
+        self.map.lock().unwrap().remove(url);
+        self.turns.remove_turn(url, idx);
+    }
 }
 
 /// The follow-up conversation per article url, sqlite-cached with the
@@ -191,6 +198,39 @@ impl TurnCache {
                 params![url, json!(turns).to_string(), now_ms() as i64],
             )
             .ok()
+        });
+    }
+
+    /// Drop the turn at `idx`, refreshing the row; the row goes when the
+    /// thread empties.
+    pub fn remove_turn(&self, url: &str, idx: usize) {
+        let _ = self.with_db(|c| {
+            let turns: Vec<Value> = c
+                .query_row(
+                    "SELECT turns FROM asklog WHERE url = ?1",
+                    params![url],
+                    |r| Ok(r.get::<_, String>(0)?),
+                )
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            if idx >= turns.len() {
+                return None;
+            }
+            let mut turns = turns;
+            turns.remove(idx);
+            if turns.is_empty() {
+                c.execute("DELETE FROM asklog WHERE url = ?1", params![url])
+                    .ok()?;
+            } else {
+                c.execute(
+                    "UPDATE asklog SET turns = ?2 WHERE url = ?1",
+                    params![url, json!(turns).to_string()],
+                )
+                .ok()?;
+            }
+            Some(())
         });
     }
 
@@ -335,6 +375,15 @@ pub fn handle(
         }
         Err(e) => json!({ "ok": false, "error": format!("run: {e}") }),
     }
+}
+
+/// Remove one cached turn and reset the thread's context window.
+pub fn handle_del(sessions: &Sessions, url: &str, idx: usize) -> Value {
+    if url.is_empty() {
+        return json!({ "ok": false, "error": "no url" });
+    }
+    sessions.drop_turn(url, idx);
+    json!({ "ok": true })
 }
 
 /// The agent for a thread: retain_history so each question appends to the

@@ -33,6 +33,8 @@ thread_local! {
     static FILING_URL: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
     /// One-shot: the persisted ?f= has been resolved against the rail.
     static FILING_RESOLVED: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// The current thread's raw (question, answer) pairs, for the copy button.
+    static ASK_TURNS: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
     /// The symbol the filings rail was last filled for; same stale-drop rule.
     static FIL_SYM: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
     /// The delegated filing click handler, kept alive for the page's life.
@@ -233,6 +235,7 @@ fn load_ask_log(url: &str) {
     if let Some(log) = js::query("[data-ask-log]") {
         js::set(&log, "innerHTML", &JsValue::from_str(""));
     }
+    ASK_TURNS.with(|t| t.borrow_mut().clear());
     if url.is_empty() {
         return;
     }
@@ -263,9 +266,15 @@ fn load_ask_log(url: &str) {
             } else {
                 String::new()
             };
-            html.push_str(&format!("<div class=\"ask-q\">{}</div>{when}", esc(&q)));
-            html.push_str(&format!("<div class=\"ask-a\">{}</div>", md_paragraphs(&a)));
+            ASK_TURNS.with(|t| t.borrow_mut().push((q.clone(), a.clone())));
+            html.push_str(&ask_q_html(i as usize, &q));
+            html.push_str(&when);
+            html.push_str(&format!(
+                "<div class=\"ask-a\" data-idx=\"{i}\">{}</div>",
+                md_paragraphs(&a)
+            ));
         }
+        html.push_str(&ask_copy_html());
         js::set(&log, "innerHTML", &JsValue::from_str(&html));
     });
 }
@@ -521,6 +530,94 @@ pub fn bind_ask() {
         "addEventListener",
         &[JsValue::from_str("keydown"), handler],
     );
+    let del = js::fn1(move |ev: JsValue| {
+        let target = js::get(&ev, "target");
+        let btn = js::call(&target, "closest", &[JsValue::from_str(".ask-del")]);
+        if js::is_missing(&btn) {
+            return JsValue::UNDEFINED;
+        }
+        let q = js::call(&btn, "closest", &[JsValue::from_str(".ask-q")]);
+        if js::is_missing(&q) {
+            return JsValue::UNDEFINED;
+        }
+        let idx = js::call(&q, "getAttribute", &[JsValue::from_str("data-idx")])
+            .as_string()
+            .unwrap_or_default();
+        let Some(log) = js::query("[data-ask-log]") else {
+            return JsValue::UNDEFINED;
+        };
+        // the bubble, its asked-at, and the matching answer
+        let time = js::get(&q, "nextElementSibling");
+        let _ = js::call(&q, "remove", &[]);
+        if !js::is_missing(&time) && js::get_str(&time, "className").contains("ask-q-time") {
+            let _ = js::call(&time, "remove", &[]);
+        }
+        if let Some(a) = js::query_within(&log, &format!(".ask-a[data-idx=\"{idx}\"]")) {
+            let _ = js::call(&a, "remove", &[]);
+        }
+        if let Ok(i) = idx.parse::<usize>() {
+            ASK_TURNS.with(|t| {
+                let mut v = t.borrow_mut();
+                if i < v.len() {
+                    v.remove(i);
+                }
+            });
+        }
+        // drop it from the cache and reset the thread's context window
+        let url = subject_url();
+        let enc = js::describe(&js::call_global(
+            "encodeURIComponent",
+            &[JsValue::from_str(&url)],
+        ));
+        rustex1_kit::api::get(&format!("/api/askdel?url={enc}&idx={idx}"), None, |_| {});
+        JsValue::UNDEFINED
+    });
+    let _ = js::call(
+        &js::document(),
+        "addEventListener",
+        &[JsValue::from_str("click"), del],
+    );
+    let cp = js::fn1(move |ev: JsValue| {
+        let target = js::get(&ev, "target");
+        let btn = js::call(&target, "closest", &[JsValue::from_str(".ask-copy")]);
+        if js::is_missing(&btn) {
+            return JsValue::UNDEFINED;
+        }
+        // the whole thread as the researcher's transcript markdown
+        let turns = ASK_TURNS.with(|t| t.borrow().clone());
+        let blocks: Vec<String> = turns
+            .iter()
+            .filter(|(_, a)| !a.trim().is_empty())
+            .map(|(q, a)| {
+                let q1 = q.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("> User: {q1}\n\n{}", a.trim())
+            })
+            .collect();
+        let text = blocks.join("\n\n---\n\n");
+        let clip = js::get(&js::get(&js::global(), "navigator"), "clipboard");
+        if !js::is_missing(&clip) && js::get(&clip, "writeText").is_function() {
+            let _ = js::call(&clip, "writeText", &[JsValue::from_str(&text)]);
+            // confirm: a green check with a brief pop, then back to the glyph
+            if let Some(i) = js::query_within(&btn, "i") {
+                js::set_attr(&i, "class", "ph ph-check");
+            }
+            js::set_attr(&btn, "class", "ask-copy copied");
+            let revert = js::fn0(move || {
+                if let Some(i) = js::query_within(&btn, "i") {
+                    js::set_attr(&i, "class", "ph ph-copy");
+                }
+                js::set_attr(&btn, "class", "ask-copy");
+                JsValue::UNDEFINED
+            });
+            let _ = js::call_global("setTimeout", &[revert, JsValue::from_f64(1500.0)]);
+        }
+        JsValue::UNDEFINED
+    });
+    let _ = js::call(
+        &js::document(),
+        "addEventListener",
+        &[JsValue::from_str("click"), cp],
+    );
 }
 
 /// One follow-up: the question joins the log, the prior turns ride along
@@ -566,6 +663,21 @@ fn ask() {
     });
 }
 
+/// The copy-whole-conversation button — the thread's last element.
+fn ask_copy_html() -> String {
+    "<div class=\"ask-copy-row\"><button class=\"ask-copy\" type=\"button\" title=\"copy the whole conversation\"><i class=\"ph ph-copy\"></i></button></div>"
+        .to_string()
+}
+
+/// One question bubble: the hover-revealed trash affordance plus the text,
+/// tagged with its turn index so a delete can name the pair.
+fn ask_q_html(idx: usize, q: &str) -> String {
+    format!(
+        "<div class=\"ask-q\" data-idx=\"{idx}\"><button class=\"ask-del\" type=\"button\" title=\"remove this question and its answer\"><i class=\"ph ph-trash\"></i></button>{}</div>",
+        esc(q)
+    )
+}
+
 /// One turn in the ask log: `q` the user's question (with its asked-at
 /// relative time, right-aligned under it), `a` the agent's markdown
 /// answer, `pending` the researching indicator, anything else an error
@@ -581,17 +693,43 @@ fn append_turn(kind: &str, text: &str, epoch: i64) {
             } else {
                 String::new()
             };
-            format!("<div class=\"ask-q\">{}</div>{when}", esc(text))
+            let idx = js::query_all(".ask-log .ask-q")
+                .map(|r| js::get_num(&r, "length") as usize)
+                .unwrap_or(0);
+            ASK_TURNS.with(|t| t.borrow_mut().push((text.to_string(), String::new())));
+            format!("{}{when}", ask_q_html(idx, text))
         }
-        "a" => format!("<div class=\"ask-a\">{}</div>", md_paragraphs(text)),
+        "a" => {
+            let idx = js::query_all(".ask-log .ask-a")
+                .map(|r| js::get_num(&r, "length") as usize)
+                .unwrap_or(0);
+            ASK_TURNS.with(|t| {
+                if let Some(last) = t.borrow_mut().last_mut() {
+                    last.1 = text.to_string();
+                }
+            });
+            format!(
+                "<div class=\"ask-a\" data-idx=\"{idx}\">{}</div>",
+                md_paragraphs(text)
+            )
+        }
         "pending" => "<div class=\"ask-pending\"><i class=\"ph ph-circle-notch ph-spin\"></i>researching…</div>".to_string(),
         _ => format!("<div class=\"ask-err\">{}</div>", esc(text)),
     };
-    let _ = js::call(
-        &log,
-        "insertAdjacentHTML",
-        &[JsValue::from_str("beforeend"), JsValue::from_str(&html)],
-    );
+    // new turns land above the copy button, which stays last
+    let anchor = js::query_within(&log, ".ask-copy-row");
+    let _ = match anchor {
+        Some(a) => js::call(
+            &a,
+            "insertAdjacentHTML",
+            &[JsValue::from_str("beforebegin"), JsValue::from_str(&html)],
+        ),
+        None => js::call(
+            &log,
+            "insertAdjacentHTML",
+            &[JsValue::from_str("beforeend"), JsValue::from_str(&html)],
+        ),
+    };
     // keep the newest turn in view — the scroll container is the shared
     // .news-scroll (article + thread), not the log itself
     if let Some(sc) = js::query(".news-scroll") {

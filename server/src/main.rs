@@ -186,6 +186,7 @@ fn main() {
     let ask_room = Arc::clone(&article_cache);
     let ask_filings = Arc::clone(&filings_cache);
     let ask_sessions = Arc::new(ask::Sessions::new());
+    let ask_del_sessions = Arc::clone(&ask_sessions);
     let ask_log_sessions = Arc::clone(&ask_sessions);
     let ask_counts_sessions = Arc::clone(&ask_sessions);
     server = server.api("/api/ask", move |_state, req| {
@@ -195,6 +196,16 @@ fn main() {
     server = server.api("/api/asklog", move |_state, req| {
         let url = req.param("url").unwrap_or_default();
         ask::asklog(&ask_log_sessions, &url)
+    });
+    // drop one cached follow-up turn (and reset the thread's context)
+    server = server.api("/api/askdel", move |_state, req| {
+        let url = req.param("url").unwrap_or_default();
+        let idx = req
+            .param("idx")
+            .unwrap_or_default()
+            .parse::<usize>()
+            .unwrap_or(usize::MAX);
+        ask::handle_del(&ask_del_sessions, &url, idx)
     });
     // question counts per article, for the headline rail's indicator
     server = server.api("/api/askcounts", move |_state, _req| {
