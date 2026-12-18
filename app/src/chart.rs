@@ -140,7 +140,15 @@ fn reset_view(cs: &[Candle]) -> View {
 }
 
 /// Smallest number of candles the wheel may zoom in to.
-const MIN_BARS: f64 = 10.0;
+const MIN_BARS: f64 = 2.0;
+/// Largest visible-bar count the wheel may zoom out to.
+const MAX_BARS: f64 = 1024.0;
+
+/// Clamp a visible-bar count to the zoom bounds — shared by the wheel and
+/// the x-axis drag so both zoom identically.
+fn clamp_count(count: f64, n: f64) -> f64 {
+    count.clamp(MIN_BARS.min(n), MAX_BARS)
+}
 
 /// Bar spacing for a view: the plot width over the visible count.
 fn view_step(v: &View) -> f64 {
@@ -150,11 +158,13 @@ fn view_step(v: &View) -> f64 {
 /// Clamp a view's offset/count so the window stays inside the candles.
 /// The high bound lets the last candle slide toward the left edge (but not
 /// past it), so panning left grows empty "future" space right of the last
-/// candle — TradingView's rightOffset.
+/// candle — TradingView's rightOffset. The low bound mirrors it: the first
+/// candle can slide toward the right edge, so panning right grows empty
+/// "past" space left of the first candle.
 fn clamp_view(v: &View, n: usize) -> View {
     let n = n as f64;
-    let count = v.count.clamp(MIN_BARS.min(n), n);
-    let offset = v.offset.clamp(0.0, (n - 2.0).max(0.0));
+    let count = clamp_count(v.count, n);
+    let offset = v.offset.clamp((2.0 - count).min(0.0), (n - 2.0).max(0.0));
     View {
         offset,
         count,
@@ -1171,7 +1181,7 @@ fn pan_move(ev: &JsValue) {
         let t = ((W - MR) - x).clamp(0.0, pw);
         let i = ((W - MR) - sx).clamp(0.0, pw);
         let new_count = if i > 1e-6 {
-            (count * i / t.max(1e-6)).clamp(MIN_BARS.min(n as f64), n as f64)
+            clamp_count(count * i / t.max(1e-6), n as f64)
         } else {
             count
         };
@@ -1206,14 +1216,14 @@ fn pan_move(ev: &JsValue) {
     } else {
         // price zoom around the centre: the ratio of the grab point to the
         // cursor (both measured from the bottom, 20% padding) scales the
-        // half-range — drag down shrinks, up expands
+        // half-range — drag down expands, up shrinks
         let h = (chart_h() - MT - MB) * VOL_FRAC;
         let grab = h - (sy - MT);
         let cur = (h - (y - MT)).max(0.0);
         let pad = 0.2 * (h - 1.0);
         let t = ((grab + pad) / (cur + pad)).max(0.1);
         let centre = (plo + phi) / 2.0;
-        let half = (phi - plo) / 2.0 / t;
+        let half = (phi - plo) / 2.0 * t;
         View {
             offset,
             count,
@@ -1420,7 +1430,7 @@ fn on_wheel(ev: &JsValue) {
         // deltaY is ~±100 per mouse notch; the exponent keeps the zoom
         // smooth across mouse / trackpad deltas
         let factor = 1.12_f64.powf((dy / 100.0).clamp(-4.0, 4.0));
-        let count = (v.count * factor).clamp(MIN_BARS.min(n as f64), n as f64);
+        let count = clamp_count(v.count * factor, n as f64);
         let offset = if js::get_bool(ev, "ctrlKey") {
             // anchor on the cursor: the candle under it stays put
             let Some((x, _)) = view_xy_raw(ev) else {
@@ -1780,15 +1790,17 @@ fn build_svg(cs: &[Candle], view: View) -> String {
         s.push_str("</g>");
     }
 
-    // date labels, ~6 across the visible window
-    let vis = (i1 - i0).max(1);
-    let every = (vis / 6).max(1);
-    for i in (i0..i1).step_by(every) {
-        let x = x_of(i as f64);
+    // date labels, ~6 evenly spaced across the full plot width; the date at
+    // each position is interpolated from the view, so the axis always fills
+    // the width and only the dates change with zoom/pan
+    let n_lbl = 6;
+    for k in 0..n_lbl {
+        let x = ML + pw * (k as f64 + 0.5) / n_lbl as f64;
+        let idx = view.offset + (x - ML) / step - 0.5;
         s.push_str(&format!(
             "<text class=\"cc-lbl\" x=\"{x:.1}\" y=\"{yb:.1}\" text-anchor=\"middle\">{lab}</text>",
             yb = H - 10.0,
-            lab = date_label(cs[i].t)
+            lab = date_label(index_to_time(cs, idx) as i64)
         ));
     }
 
