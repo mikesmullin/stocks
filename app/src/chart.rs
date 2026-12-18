@@ -2159,10 +2159,18 @@ fn on_move(ev: &JsValue) {
     let n = plot.cs.len();
     let view = current_view(&plot.cs);
     let step = view_step(&view);
-    let i = (view.offset + (x - ML) / step - 0.5)
-        .round()
-        .clamp(0.0, n as f64 - 1.0) as usize;
-    let cx = ML + step * (i as f64 - view.offset) + step / 2.0;
+    // the fractional candle index under the cursor, unclamped: within the
+    // data the vertical line snaps to the nearest candle, beyond it (the
+    // past/future empty space) it follows the cursor and the date label
+    // extrapolates
+    let fi = view.offset + (x - ML) / step - 0.5;
+    let i = fi.round().clamp(0.0, n as f64 - 1.0) as usize;
+    let beyond = fi < 0.0 || fi > (n - 1) as f64;
+    let cx = if beyond {
+        x
+    } else {
+        ML + step * (i as f64 - view.offset) + step / 2.0
+    };
     let ph_price = (H - MT - MB) * VOL_FRAC;
     let span = (view.phi - view.plo).max(f64::EPSILON);
     let price = view.phi - (y - MT) / ph_price * span;
@@ -2187,7 +2195,12 @@ fn on_move(ev: &JsValue) {
     js::set_attr(&cross.xbg, "width", &num(48.0));
     js::set_attr(&cross.xbg, "height", &num(15.0));
     js::set_attr(&cross.xlab, "x", &num(cx));
-    js::set_text(&cross.xlab, &date_label(plot.cs[i].t));
+    let xlab_t = if beyond {
+        index_to_time(&plot.cs, fi) as i64
+    } else {
+        plot.cs[i].t
+    };
+    js::set_text(&cross.xlab, &date_label(xlab_t));
     js::set(
         &cross.ohlc,
         "innerHTML",
