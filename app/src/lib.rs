@@ -58,6 +58,9 @@ impl App for Stock {
         perf_badge::ensure_tick();
         // the URL mirrors the selection from the first paint on
         store::persist(&store::selected());
+        // reconcile the in-memory list with the server-side sqlite board
+        // (and migrate any legacy localStorage list once)
+        store::sync_watchlist();
     }
 }
 

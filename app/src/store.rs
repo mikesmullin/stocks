@@ -15,6 +15,8 @@ use rustex1_kit::mjs::Def;
 
 use crate::sse;
 
+/// Legacy localStorage key for the watchlist — read once to migrate to the
+/// server-side sqlite board, then removed.
 const LS_KEY: &str = "stock.watchlist";
 /// Persisted column sort (col + dir) — see load_sort/save_sort.
 const SORT_KEY: &str = "stock.sort";
@@ -385,28 +387,43 @@ fn contains_sym(tickers: &JsValue, sym: &str) -> bool {
 
 // ── persistence ────────────────────────────────────────────────────────────
 
-/// Load the ticker list from localStorage; first run seeds with SPCX.
-fn load() -> Array {
+/// Parse a JSON array of ticker strings into a normalized deduped list.
+fn parse_sym_array(v: &JsValue) -> Vec<String> {
     let mut syms: Vec<String> = Vec::new();
-    if let Some(text) = ls_get() {
-        if let Ok(v) = js_sys::JSON::parse(&text) {
-            if let Some(list) = v.dyn_ref::<Array>() {
-                for i in 0..list.length() {
-                    if let Some(s) = list.get(i).as_string() {
-                        let s = s.trim().to_uppercase();
-                        if !s.is_empty() && !syms.contains(&s) {
-                            syms.push(s);
-                        }
-                    }
+    if let Some(list) = v.dyn_ref::<Array>() {
+        for i in 0..list.length() {
+            if let Some(raw) = list.get(i).as_string() {
+                let s = raw.trim().to_uppercase();
+                if !s.is_empty() && !syms.contains(&s) {
+                    syms.push(s);
                 }
             }
         }
     }
-    if syms.is_empty() {
-        syms.extend(SEED.iter().map(|s| s.to_string()));
-    }
+    syms
+}
+
+/// The legacy localStorage watchlist, if it carried any tickers.
+fn legacy_syms() -> Option<Vec<String>> {
+    let text = ls_get()?;
+    let v = js_sys::JSON::parse(&text).ok()?;
+    let syms = parse_sym_array(&v);
+    if syms.is_empty() { None } else { Some(syms) }
+}
+
+/// Initial in-memory list: legacy localStorage if present, else the seed.
+/// This paints immediately; `sync_watchlist` replaces it with the sqlite
+/// board (migrating the legacy list on a fresh database) as soon as it answers.
+fn load() -> Array {
+    let syms = legacy_syms().unwrap_or_else(|| {
+        SEED.iter().map(|s| s.to_string()).collect::<Vec<String>>()
+    });
+    tickers_js(&syms)
+}
+
+fn tickers_js(syms: &[String]) -> Array {
     let out = js::new_array();
-    for sym in &syms {
+    for sym in syms {
         let obj = js::new_object();
         js::set_str(&obj, "sym", sym);
         out.push(&obj.into());
@@ -414,9 +431,95 @@ fn load() -> Array {
     out
 }
 
+fn flat_arr(syms: &[String]) -> Array {
+    let out = js::new_array();
+    for sym in syms {
+        out.push(&JsValue::from_str(sym));
+    }
+    out
+}
+
+/// Boot-time reconciliation with `/api/watchlist`: on an initialized board
+/// the server list wins (and the stale legacy localStorage key is dropped);
+/// on a fresh board migrate the legacy localStorage list once, or seed SPCX.
+pub fn sync_watchlist() {
+    rustex1_kit::api::get("/api/watchlist", None, |v| {
+        if !rustex1_kit::lifecycle::am_current() {
+            return;
+        }
+        if !js::flag(&v, "ok", false) {
+            return;
+        }
+        let initialized = js::get_bool(&v, "initialized");
+        if initialized {
+            let syms = parse_sym_array(&js::get(&v, "tickers"));
+            clear_legacy();
+            apply_server_list(syms);
+            return;
+        }
+        // fresh database: move the old localStorage list over once, else seed
+        let syms = legacy_syms().unwrap_or_else(|| {
+            SEED.iter().map(|s| s.to_string()).collect::<Vec<String>>()
+        });
+        let payload = js::new_object();
+        js::set(&payload, "tickers", &flat_arr(&syms).into());
+        js::set_bool(&payload, "migrate", true);
+        let payload_js: JsValue = payload.into();
+        rustex1_kit::api::post_json("/api/watchlist", &payload_js, |r| {
+            if !rustex1_kit::lifecycle::am_current() {
+                return;
+            }
+            if !js::flag(&r, "ok", false) {
+                let err = js::get_str(&r, "error");
+                session::toast(
+                    &format!("watchlist sync failed: {err}"),
+                    "err",
+                );
+                return;
+            }
+            let syms = parse_sym_array(&js::get(&r, "tickers"));
+            clear_legacy();
+            apply_server_list(syms);
+        });
+    });
+}
+
+/// Replace the store's ticker list with the server's answer, preserving the
+/// current selection when it is still listed, otherwise following the first
+/// row; resubscribe the SSE feed when the symbol set changed.
+fn apply_server_list(syms: Vec<String>) {
+    let this = mjs::store_ref("watchlist");
+    if js::is_missing(&this) {
+        return;
+    }
+    let old_syms = syms_of(&js::get(&this, "tickers"));
+    let old_sel = js::get_str(&this, "selected");
+    let arr = tickers_js(&syms);
+    let arr_js: JsValue = arr.into();
+    js::set(&this, "tickers", &arr_js);
+
+    let new_sel = if syms.contains(&old_sel) {
+        old_sel
+    } else {
+        syms.first().cloned().unwrap_or_default()
+    };
+    if new_sel != js::get_str(&this, "selected") {
+        js::set_str(&this, "selected", &new_sel);
+        follow(&new_sel);
+    }
+    if old_syms != syms {
+        sse::reopen();
+    }
+    // a ?s= in the URL still wins when the server list carries it
+    let want = url_sym();
+    if !want.is_empty() && syms.contains(&want) && js::get_str(&this, "selected") != want {
+        js::set_str(&this, "selected", &want);
+        follow(&want);
+    }
+}
+
 fn save(tickers: &JsValue) {
     let mut seen: Vec<String> = Vec::new();
-    let flat = js::new_array();
     if let Some(list) = tickers.dyn_ref::<Array>() {
         for i in 0..list.length() {
             let sym = js::get_str(&list.get(i), "sym").trim().to_uppercase();
@@ -425,15 +528,21 @@ fn save(tickers: &JsValue) {
             }
             // persistence boundary: normalize and never write a duplicate,
             // even if some future path mutates the array in place
-            seen.push(sym.clone());
-            flat.push(&JsValue::from_str(&sym));
+            seen.push(sym);
         }
     }
-    if let Ok(text) = js_sys::JSON::stringify(&flat.into()) {
-        if let Some(s) = text.as_string() {
-            ls_set(&s);
+    let payload = js::new_object();
+    js::set(&payload, "tickers", &flat_arr(&seen).into());
+    let payload_js: JsValue = payload.into();
+    rustex1_kit::api::post_json("/api/watchlist", &payload_js, |v| {
+        if !rustex1_kit::lifecycle::am_current() {
+            return;
         }
-    }
+        if !js::flag(&v, "ok", false) {
+            let err = js::get_str(&v, "error");
+            session::toast(&format!("watchlist save failed: {err}"), "err");
+        }
+    });
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -645,9 +754,9 @@ fn ls_get() -> Option<String> {
     storage()?.get_item(LS_KEY).ok().flatten()
 }
 
-fn ls_set(text: &str) {
+fn clear_legacy() {
     if let Some(s) = storage() {
-        let _ = s.set_item(LS_KEY, text);
+        let _ = s.remove_item(LS_KEY);
     }
 }
 

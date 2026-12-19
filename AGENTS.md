@@ -37,7 +37,10 @@ STOCK_DEMO_FALLBACK=1 ./dev.sh     # labelled demo candles during outages (off b
 ```
 
 The watchlist starts with one practice ticker (SPCX) on first run; the list
-persists in `localStorage` (`stock.watchlist`) afterwards. `+` adds a ticker
+is shared by every device in SQLite (`tmp/stock.db`, table `watchlist`,
+served by `GET`/`POST /api/watchlist`) afterwards. Existing
+`localStorage` (`stock.watchlist`) lists are migrated once on boot and the
+legacy key is removed. `+` adds a ticker
 (Enter submits), `×` on a row removes it, clicking a row charts it. JSON
 views of both feeds: `/api/quotes.json?symbols=AAPL,SPCX` and
 `/api/candles?symbol=AAPL`.

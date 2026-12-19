@@ -6,6 +6,7 @@
 //!
 //!   GET /api/quotes?symbols=AAPL,MSFT   SSE, one snapshot frame per second
 //!   GET /api/quotes.json?symbols=…      the same snapshot as plain JSON
+//!   GET/POST /api/watchlist             shared watchlist persisted in sqlite
 //!
 //! and the background poller that keeps the cache fed from the TradingView
 //! socket feed.
@@ -21,6 +22,7 @@ mod newsroom;
 mod quotes;
 mod tvcandles;
 mod tvws;
+mod watchlist;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -44,6 +46,18 @@ fn main() {
     quotes::spawn_poller(Arc::clone(&hub), Arc::clone(&feed), Arc::clone(&candle_cache));
 
     let mut server = Server::new(config);
+
+    // Global watchlist persisted in sqlite (one ordered list for all users).
+    let watchlist = Arc::new(watchlist::Watchlist::new());
+    let wl = Arc::clone(&watchlist);
+    server = server.api("/api/watchlist", move |_state, req| match req.method.as_str() {
+        "GET" | "HEAD" => wl.get(),
+        "POST" | "PUT" => match req.json() {
+            Some(body) => wl.put(&body),
+            None => serde_json::json!({ "ok": false, "error": "expected a JSON body" }),
+        },
+        _ => serde_json::json!({ "ok": false, "error": "method not allowed" }),
+    });
 
     // SSE stream — the watchlist's live feed.
     let sse_hub = Arc::clone(&hub);
