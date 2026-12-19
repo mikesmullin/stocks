@@ -782,12 +782,18 @@ ol.news-fns li {
   min-height: 0;
   margin-top: 10px;
   cursor: crosshair;
+  /* touch gestures belong to the chart (pan / pinch zoom), not the page */
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .chart svg.cc {
   display: block;
   width: 100%;
   height: 100%;
+  touch-action: none;
 }
 
 /* right sidebar: full available height; the list scrolls past the fold */
@@ -1519,4 +1525,115 @@ ol.news-fns li {
 
 .news-ask i {
   font-size: 12px;
+}
+
+
+/* ── tablet / touch layout ─────────────────────────────────────────────
+   Kindle Fire / Android tablets: shrink the sidebar before stacking, and
+   stack chart over sidebar in portrait so the plot keeps a useful width. */
+@media (max-width: 1040px) {
+  .layout {
+    gap: 10px;
+    padding: 0 10px 10px;
+  }
+  .side {
+    width: 280px;
+  }
+  .chart-card .card-title {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .news-main {
+    gap: 10px;
+  }
+  .news-side {
+    width: 240px;
+  }
+}
+
+@media (max-width: 860px) {
+  .layout {
+    flex-direction: column;
+    overflow-y: auto;
+    overflow-x: hidden;
+    gap: 8px;
+    padding: 0 8px 8px;
+  }
+  .chart-card {
+    flex: 1 1 58%;
+    min-height: 300px;
+  }
+  .side {
+    width: auto;
+    flex: 0 0 40%;
+    min-height: 220px;
+  }
+  .news-card {
+    flex: 1 1 auto;
+    min-height: 68vh;
+  }
+  .news-main {
+    flex-direction: column;
+  }
+  .news-left {
+    min-height: 52vh;
+  }
+  .news-side {
+    width: auto;
+    flex: 0 0 auto;
+    max-height: 30vh;
+    border-left: none;
+    border-top: 1px solid var(--line);
+    padding: 10px 2px 8px;
+  }
+  .card {
+    padding: 12px 12px;
+  }
+  .chart-card .card-title,
+  .news-card .card-title,
+  .side .card-title {
+    margin-bottom: 8px;
+  }
+}
+
+/* touch has no hover: keep the remove/delete affordances visible and give
+   the compact controls a finger-sized hit target */
+@media (hover: none), (pointer: coarse) {
+  .nav a {
+    padding: 8px 13px 6px;
+  }
+  .period-btn,
+  .line-tool-btn {
+    padding: 7px 9px;
+    font-size: 12px;
+  }
+  .qrow {
+    padding-top: 11px;
+    padding-bottom: 11px;
+  }
+  .q-x {
+    opacity: 0.6;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+  .q-x:active {
+    opacity: 1;
+  }
+  .splitter {
+    height: 18px;
+  }
+  .ask-del {
+    display: inline-flex;
+  }
+  .news-row {
+    padding: 7px 0;
+  }
+  .news-side .filing-row {
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
 }

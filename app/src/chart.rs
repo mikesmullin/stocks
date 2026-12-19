@@ -662,6 +662,62 @@ thread_local! {
     static PAN: std::cell::RefCell<Pan> = std::cell::RefCell::new(Pan::default());
 }
 
+/// A touch/pen pointer currently down on the chart (client coords).
+#[derive(Clone, Copy)]
+struct TouchPoint {
+    id: f64,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum TouchMode {
+    #[default]
+    None,
+    /// one finger down — pan (or a pending line-tool tap)
+    Drag,
+    /// two fingers down — pinch zoom / pan
+    Pinch,
+}
+
+#[derive(Clone, Copy)]
+struct Pinch {
+    v0: View,
+    d0: f64,
+    /// fractional candle index under the starting midpoint
+    anchor: f64,
+    /// starting midpoint y (viewBox) for manual price panning
+    my0: f64,
+}
+
+impl Default for Pinch {
+    fn default() -> Self {
+        Self {
+            v0: View { offset: 0.0, count: 1.0, plo: 0.0, phi: 1.0 },
+            d0: 1.0,
+            anchor: 0.0,
+            my0: 0.0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TouchState {
+    mode: TouchMode,
+    pts: Vec<TouchPoint>,
+    /// single-finger gesture start (client coords) and movement flag
+    sx: f64,
+    sy: f64,
+    moved: bool,
+    /// line tool: tap places points instead of panning
+    line_tap: bool,
+    pinch: Option<Pinch>,
+}
+
+thread_local! {
+    static TOUCH: std::cell::RefCell<TouchState> = std::cell::RefCell::new(TouchState::default());
+}
+
 /// A user-drawn line: its points as (unix seconds, price).
 #[derive(Clone)]
 struct Line {
@@ -997,18 +1053,40 @@ fn wire_range() {
         range_key(&ev);
         JsValue::UNDEFINED
     });
+    let pmove = js::fn1(|ev: JsValue| {
+        on_pointer_move(&ev);
+        JsValue::UNDEFINED
+    });
+    let pup = js::fn1(|ev: JsValue| {
+        on_pointer_end(&ev, false);
+        JsValue::UNDEFINED
+    });
+    let pcancel = js::fn1(|ev: JsValue| {
+        on_pointer_end(&ev, true);
+        JsValue::UNDEFINED
+    });
 
     let g = js::global();
+    let opts = js::obj();
+    js::set_bool(&opts, "passive", false);
+    let opts: JsValue = opts.into();
     for (prop, ty, closure) in [
         ("__STOCK_RANGE_MOVE__", "mousemove", &mv),
         ("__STOCK_RANGE_UP__", "mouseup", &up),
         ("__STOCK_RANGE_KEY__", "keydown", &key),
+        ("__STOCK_PTR_MOVE__", "pointermove", &pmove),
+        ("__STOCK_PTR_UP__", "pointerup", &pup),
+        ("__STOCK_PTR_CANCEL__", "pointercancel", &pcancel),
     ] {
         let old = js::get(&g, prop);
         if !js::is_missing(&old) {
             let _ = js::call(&g, "removeEventListener", &[JsValue::from_str(ty), old]);
         }
-        let _ = js::call(&g, "addEventListener", &[JsValue::from_str(ty), closure.clone()]);
+        let _ = js::call(
+            &g,
+            "addEventListener",
+            &[JsValue::from_str(ty), closure.clone(), opts.clone()],
+        );
         js::set(&g, prop, closure);
     }
 
@@ -1017,6 +1095,9 @@ fn wire_range() {
         h.push(mv);
         h.push(up);
         h.push(key);
+        h.push(pmove);
+        h.push(pup);
+        h.push(pcancel);
     });
 }
 
@@ -1108,9 +1189,10 @@ fn range_key(ev: &JsValue) {
     }
 }
 
-/// Client coords → viewBox coords, unclamped — the axis-pan and wheel
-/// handlers need the raw position (the margins are valid drag targets).
-fn view_xy_raw(ev: &JsValue) -> Option<(f64, f64)> {
+/// Client coords → viewBox coords, unclamped — the axis-pan, wheel and
+/// touch handlers need the raw position (the margins are valid drag
+/// targets).
+fn client_to_view(cx: f64, cy: f64) -> Option<(f64, f64)> {
     let H = chart_h();
     let svg = js::query("[data-chart] svg")?;
     let rect = js::call(&svg, "getBoundingClientRect", &[]);
@@ -1123,9 +1205,17 @@ fn view_xy_raw(ev: &JsValue) -> Option<(f64, f64)> {
     let scale = (rw / W).min(rh / H);
     let ox = (rw - W * scale) / 2.0;
     let oy = (rh - H * scale) / 2.0;
-    let x = (js::get_num(ev, "clientX") - js::get_num(&rect, "left") - ox) / scale;
-    let y = (js::get_num(ev, "clientY") - js::get_num(&rect, "top") - oy) / scale;
+    let x = (cx - js::get_num(&rect, "left") - ox) / scale;
+    let y = (cy - js::get_num(&rect, "top") - oy) / scale;
     Some((x, y))
+}
+
+/// Client coords from a mouse/pointer event → viewBox coords, unclamped.
+fn view_xy_raw(ev: &JsValue) -> Option<(f64, f64)> {
+    client_to_view(
+        js::get_num(ev, "clientX"),
+        js::get_num(ev, "clientY"),
+    )
 }
 
 /// Client coords → viewBox coords, clamped to the plot area.
@@ -1133,6 +1223,379 @@ fn view_xy(ev: &JsValue) -> Option<(f64, f64)> {
     let H = chart_h();
     let (x, y) = view_xy_raw(ev)?;
     Some((x.clamp(ML, W - MR), y.clamp(MT, H - MB)))
+}
+
+// ── touch / pen gestures ──────────────────────────────────────────────────
+//
+// Pointer events (not mouse/touch pairs) with pointer capture on the
+// persistent `[data-chart]` div: repaint() swaps the <svg>, and capture
+// keeps move/up events flowing to div → window after that swap. One
+// finger pans (or drags an axis to zoom, mirroring the mouse); two
+// fingers pinch-zoom the time axis around their midpoint. Mouse events
+// stay on the existing path; pointerType "mouse" is ignored here.
+
+fn is_touch_pointer(ev: &JsValue) -> bool {
+    let ty = js::get_str(ev, "pointerType");
+    ty != "mouse"
+}
+
+/// Remember/update a pointer in the active touch list.
+fn touch_put(id: f64, x: f64, y: f64) -> usize {
+    TOUCH.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(p) = t.pts.iter_mut().find(|p| p.id == id) {
+            p.x = x;
+            p.y = y;
+        } else {
+            t.pts.push(TouchPoint { id, x, y });
+        }
+        t.pts.len()
+    })
+}
+
+fn touch_remove(id: f64) -> (usize, Option<TouchPoint>) {
+    TOUCH.with(|t| {
+        let mut t = t.borrow_mut();
+        t.pts.retain(|p| p.id != id);
+        (t.pts.len(), t.pts.first().copied())
+    })
+}
+
+fn touch_two_client() -> Option<((f64, f64), (f64, f64))> {
+    TOUCH.with(|t| {
+        let t = t.borrow();
+        if t.pts.len() < 2 {
+            return None;
+        }
+        let a = t.pts[0];
+        let b = t.pts[1];
+        Some(((a.x, a.y), (b.x, b.y)))
+    })
+}
+
+fn on_pointer_down(ev: &JsValue) {
+    if !is_touch_pointer(ev) {
+        return;
+    }
+    let _ = js::call(ev, "preventDefault", &[]);
+    let id = js::get_num(ev, "pointerId");
+    let cx = js::get_num(ev, "clientX");
+    let cy = js::get_num(ev, "clientY");
+    if let Some(div) = js::query("[data-chart]") {
+        let _ = js::call(&div, "setPointerCapture", &[JsValue::from_f64(id)]);
+    }
+    let len = touch_put(id, cx, cy);
+    if len >= 2 {
+        let already = TOUCH.with(|t| t.borrow().mode == TouchMode::Pinch);
+        if !already {
+            cancel_single_gesture();
+            start_pinch();
+        }
+    } else if len == 1 {
+        start_single_client(cx, cy);
+    }
+}
+
+/// Drop an in-progress single-finger drag without treating it as a tap
+/// (used when the second finger of a pinch lands).
+fn cancel_single_gesture() {
+    if DRAG_HANDLE.with(|d| d.get().0 >= 0) {
+        handle_up();
+    } else {
+        let (axis, panned, line) = PAN.with(|p| {
+            let p = p.borrow();
+            (p.axis, p.panned, p.line)
+        });
+        if axis != PanAxis::None {
+            PAN.with(|p| p.borrow_mut().axis = PanAxis::None);
+            if axis == PanAxis::Body && line > 0 && panned {
+                persist_lines();
+            } else if panned || axis != PanAxis::Body {
+                persist_view();
+            }
+            DRAG_PTS.with(|d| d.borrow_mut().clear());
+        }
+    }
+    TOUCH.with(|t| {
+        let mut t = t.borrow_mut();
+        t.line_tap = false;
+        t.moved = false;
+        t.pinch = None;
+    });
+    on_leave();
+}
+
+fn start_single_client(cx: f64, cy: f64) {
+    let Some((x, y)) = client_to_view(cx, cy) else {
+        return;
+    };
+    TOUCH.with(|t| {
+        let mut t = t.borrow_mut();
+        t.mode = TouchMode::Drag;
+        t.sx = cx;
+        t.sy = cy;
+        t.moved = false;
+        t.line_tap = false;
+        t.pinch = None;
+    });
+    let H = chart_h();
+    if y > H - MB {
+        start_pan_at(PanAxis::X, x, y);
+        return;
+    }
+    if x > W - MR {
+        start_pan_at(PanAxis::Y, x, y);
+        return;
+    }
+    if LINE_TOOL.with(|t| t.get()) {
+        TOUCH.with(|t| t.borrow_mut().line_tap = true);
+        CURSOR.with(|c| c.set((x.clamp(ML, W - MR), y.clamp(MT, H - MB))));
+        return;
+    }
+    if let Some((id, idx)) = handle_hit(x, y) {
+        DRAG_HANDLE.with(|d| d.set((id, idx)));
+        on_leave();
+        wire_range();
+        return;
+    }
+    start_pan_at(PanAxis::Body, x, y);
+}
+
+fn start_pinch() {
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    if plot.cs.is_empty() {
+        return;
+    }
+    let Some((a, b)) = touch_two_client() else {
+        return;
+    };
+    let Some((x0, y0)) = client_to_view(a.0, a.1) else {
+        return;
+    };
+    let Some((x1, y1)) = client_to_view(b.0, b.1) else {
+        return;
+    };
+    let d0 = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt().max(1.0);
+    let mx0 = (x0 + x1) / 2.0;
+    let my0 = (y0 + y1) / 2.0;
+    let v0 = current_view(&plot.cs);
+    let step0 = view_step(&v0);
+    let anchor = v0.offset + (mx0 - ML) / step0;
+    TOUCH.with(|t| {
+        let mut t = t.borrow_mut();
+        t.mode = TouchMode::Pinch;
+        t.moved = true;
+        t.line_tap = false;
+        t.pinch = Some(Pinch { v0, d0, anchor, my0 });
+    });
+    on_leave();
+}
+
+fn pinch_move() {
+    let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let n = plot.cs.len();
+    if n == 0 {
+        return;
+    }
+    let Some(pinch) = TOUCH.with(|t| t.borrow().pinch) else {
+        return;
+    };
+    let Some((a, b)) = touch_two_client() else {
+        return;
+    };
+    let Some((x0, y0)) = client_to_view(a.0, a.1) else {
+        return;
+    };
+    let Some((x1, y1)) = client_to_view(b.0, b.1) else {
+        return;
+    };
+    let d = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt().max(1.0);
+    let mx = (x0 + x1) / 2.0;
+    let my = (y0 + y1) / 2.0;
+    // fingers apart (d > d0) → fewer visible bars (zoom in)
+    let new_count = clamp_count(pinch.v0.count * pinch.d0 / d, n as f64);
+    let step = (W - ML - MR) / new_count.max(1.0);
+    let offset = pinch.anchor - (mx - ML) / step;
+    let mut plo = pinch.v0.plo;
+    let mut phi = pinch.v0.phi;
+    if !PRICE_AUTO.with(|a| a.get()) {
+        let ph_price = (chart_h() - MT - MB) * VOL_FRAC;
+        let span = (phi - plo).max(f64::EPSILON);
+        let dprice = (my - pinch.my0) * span / ph_price;
+        plo += dprice;
+        phi += dprice;
+    }
+    let view = View { offset, count: new_count, plo, phi };
+    let v = apply_auto_price(&plot.cs, clamp_view(&view, n));
+    set_view(v);
+    repaint();
+}
+
+fn on_pointer_move(ev: &JsValue) {
+    if !is_touch_pointer(ev) {
+        return;
+    }
+    let id = js::get_num(ev, "pointerId");
+    let cx = js::get_num(ev, "clientX");
+    let cy = js::get_num(ev, "clientY");
+    let (tracked, mode, len) = TOUCH.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(p) = t.pts.iter_mut().find(|p| p.id == id) else {
+            return (false, TouchMode::None, 0);
+        };
+        p.x = cx;
+        p.y = cy;
+        if t.mode == TouchMode::Drag {
+            let dx = cx - t.sx;
+            let dy = cy - t.sy;
+            if dx * dx + dy * dy > 36.0 {
+                t.moved = true;
+            }
+        }
+        (true, t.mode, t.pts.len())
+    });
+    if !tracked {
+        return;
+    }
+    let _ = js::call(ev, "preventDefault", &[]);
+    if mode == TouchMode::Pinch {
+        if len >= 2 {
+            pinch_move();
+        }
+        return;
+    }
+    if mode == TouchMode::Drag {
+        if DRAG_HANDLE.with(|d| d.get().0 >= 0) {
+            handle_move(ev);
+            return;
+        }
+        let (axis, line_tap) = TOUCH.with(|t| {
+            let t = t.borrow();
+            (PAN.with(|p| p.borrow().axis), t.line_tap)
+        });
+        if axis != PanAxis::None {
+            if let Some((x, y)) = view_xy_raw(ev) {
+                pan_move_at(x, y);
+            }
+        } else if line_tap {
+            if let Some((x, y)) = view_xy_raw(ev) {
+                let H = chart_h();
+                CURSOR.with(|c| {
+                    c.set((x.clamp(ML, W - MR), y.clamp(MT, H - MB)))
+                });
+                update_line_preview();
+            }
+        }
+    }
+}
+
+fn on_pointer_end(ev: &JsValue, cancelled: bool) {
+    if !is_touch_pointer(ev) {
+        return;
+    }
+    let id = js::get_num(ev, "pointerId");
+    let cx = js::get_num(ev, "clientX");
+    let cy = js::get_num(ev, "clientY");
+    TOUCH.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(p) = t.pts.iter_mut().find(|p| p.id == id) {
+            p.x = cx;
+            p.y = cy;
+            if t.mode == TouchMode::Drag {
+                let dx = cx - t.sx;
+                let dy = cy - t.sy;
+                if dx * dx + dy * dy > 36.0 {
+                    t.moved = true;
+                }
+            }
+        }
+    });
+    if cancelled {
+        touch_remove(id);
+        cancel_single_gesture();
+        TOUCH.with(|t| {
+            let mut t = t.borrow_mut();
+            t.mode = TouchMode::None;
+            t.pinch = None;
+            t.pts.clear();
+        });
+        return;
+    }
+    let (len, remaining) = touch_remove(id);
+    let mode = TOUCH.with(|t| t.borrow().mode);
+    if len == 0 {
+        if mode == TouchMode::Pinch {
+            TOUCH.with(|t| {
+                let mut t = t.borrow_mut();
+                t.mode = TouchMode::None;
+                t.pinch = None;
+                t.moved = false;
+            });
+            persist_view();
+        } else if mode == TouchMode::Drag {
+            finish_single(ev);
+            TOUCH.with(|t| {
+                let mut t = t.borrow_mut();
+                t.mode = TouchMode::None;
+                t.line_tap = false;
+                t.moved = false;
+            });
+        }
+    } else if len == 1 && mode == TouchMode::Pinch {
+        // one finger lifted out of a pinch: continue as a pan
+        persist_view();
+        TOUCH.with(|t| {
+            let mut t = t.borrow_mut();
+            t.mode = TouchMode::None;
+            t.pinch = None;
+            t.moved = false;
+        });
+        if let Some(p) = remaining {
+            start_single_client(p.x, p.y);
+        }
+    }
+}
+
+fn finish_single(ev: &JsValue) {
+    let (line_tap, moved, sx, sy) = TOUCH.with(|t| {
+        let t = t.borrow();
+        (t.line_tap, t.moved, t.sx, t.sy)
+    });
+    if DRAG_HANDLE.with(|d| d.get().0 >= 0) {
+        handle_up();
+        return;
+    }
+    if line_tap {
+        if !moved {
+            if let Some((x, y)) = client_to_view(sx, sy) {
+                let H = chart_h();
+                if x >= ML && x <= W - MR && y >= MT && y <= H - MB {
+                    let len = DRAFT.with(|d| d.borrow().len());
+                    SHIFT.with(|s| s.set(false));
+                    CURSOR.with(|c| c.set((x, y)));
+                    add_line_point(x, y);
+                    if len >= 1 {
+                        finish_line();
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let (axis, panned) = PAN.with(|p| {
+        let p = p.borrow();
+        (p.axis, p.panned)
+    });
+    if axis != PanAxis::None {
+        pan_up(ev);
+        if axis == PanAxis::Body && !panned && !moved {
+            on_move_client(sx, sy, false);
+        }
+    }
 }
 
 /// SVG mousedown: SHIFT+LMB starts a measurement at the click point; a
@@ -1207,6 +1670,10 @@ fn on_down(ev: &JsValue) {
 /// hand the cursor to the window-level drag handlers (wire_range).
 fn start_pan(axis: PanAxis, x: f64, y: f64, ev: &JsValue) {
     let _ = js::call(ev, "preventDefault", &[]);
+    start_pan_at(axis, x, y);
+}
+
+fn start_pan_at(axis: PanAxis, x: f64, y: f64) {
     let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
         return;
     };
@@ -1252,6 +1719,10 @@ fn pan_move(ev: &JsValue) {
     let Some((x, y)) = view_xy_raw(ev) else {
         return;
     };
+    pan_move_at(x, y);
+}
+
+fn pan_move_at(x: f64, y: f64) {
     let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
         return;
     };
@@ -2172,6 +2643,17 @@ fn bind_crosshair() {
         "addEventListener",
         &[JsValue::from_str("wheel"), wh],
     );
+    // touch/pen gestures: pointer capture lands on the persistent chart
+    // container, so moves keep arriving after repaint swaps the <svg>
+    let pd = js::fn1(|ev: JsValue| {
+        on_pointer_down(&ev);
+        JsValue::UNDEFINED
+    });
+    let _ = js::call(
+        &svg,
+        "addEventListener",
+        &[JsValue::from_str("pointerdown"), pd],
+    );
     wire_range();
     // re-assert the column sort on row re-renders (see sse::watch_rows)
     crate::sse::watch_rows();
@@ -2238,6 +2720,12 @@ fn watch_panel() {
 /// Pointer in, values out: the vertical line snaps to the nearest candle,
 /// the horizontal one tracks the exact y; both axis labels follow.
 fn on_move(ev: &JsValue) {
+    let cx = js::get_num(ev, "clientX");
+    let cy = js::get_num(ev, "clientY");
+    on_move_client(cx, cy, js::get_bool(ev, "shiftKey"));
+}
+
+fn on_move_client(cx: f64, cy: f64, shift: bool) {
     let H = chart_h();
     // the range tool / an axis pan own the cursor while they're active
     if RANGE.with(|r| matches!(r.borrow().state, RState::Drag | RState::Armed)) {
@@ -2249,9 +2737,6 @@ fn on_move(ev: &JsValue) {
     if DRAG_HANDLE.with(|d| d.get().0 >= 0) {
         return;
     }
-    let Some(svg) = js::query("[data-chart] svg") else {
-        return;
-    };
     let Some(plot) = PLOT.with(|p| p.borrow().clone()) else {
         return;
     };
@@ -2261,20 +2746,11 @@ fn on_move(ev: &JsValue) {
     if plot.cs.is_empty() {
         return;
     }
-    let rect = js::call(&svg, "getBoundingClientRect", &[]);
-    let rw = js::get_num(&rect, "width");
-    let rh = js::get_num(&rect, "height");
-    if rw <= 0.0 || rh <= 0.0 {
+    let Some((x, y)) = client_to_view(cx, cy) else {
         return;
-    }
-    // preserveAspectRatio="meet": uniform scale, centred letterbox
-    let scale = (rw / W).min(rh / H);
-    let ox = (rw - W * scale) / 2.0;
-    let oy = (rh - H * scale) / 2.0;
-    let x = (js::get_num(ev, "clientX") - js::get_num(&rect, "left") - ox) / scale;
-    let y = (js::get_num(ev, "clientY") - js::get_num(&rect, "top") - oy) / scale;
+    };
     set_chart_cursor(x, y);
-    SHIFT.with(|s| s.set(js::get_bool(ev, "shiftKey")));
+    SHIFT.with(|s| s.set(shift));
     if !(x >= ML && x <= W - MR && y >= MT && y <= H - MB) {
         on_leave();
         return;
