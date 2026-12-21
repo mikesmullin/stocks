@@ -19,7 +19,17 @@ each headline to an agent that returns the article text. The frontend is Rust
 compiled to WebAssembly with hot reload: edit a source file and the running
 page swaps in the new build with state kept. No API keys, no accounts, no bill.
 
-![Charts view: candlestick chart with volume, live quote sidebar and symbol info](images/chart.png)
+The **VRVP** button toggles the Visible Range Volume Profile. Blue bars on the
+right show estimated volume by price for the visible candles. The amber bar
+marks the point of control (POC), the price band with the most volume. Move
+the crosshair to see a band's volume and how it compares with the average
+across all 64 bands. Pan or zoom to recalculate the profile.
+
+The chart spreads each candle's volume evenly from low to high, so the
+profile is an estimate. Live quotes can extend the latest candle's range.
+Volume comes from the last candle fetch.
+
+![Three-month candlestick chart with trend lines, a visible range volume profile, live quotes and symbol info](images/chart-vrvp.png)
 
 ![Newsroom view: the article and its takes beside the positive/negative factors and the headline rail](images/newsroom-factors.png)
 

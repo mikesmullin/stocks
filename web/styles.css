@@ -897,6 +897,36 @@ ol.news-fns li {
   stroke-width: 1;
 }
 
+/* Price profile behind the candles. Keep chart gestures on the plot. */
+.cc .cc-vrvp,
+.cc .cc-vrvp-hover {
+  pointer-events: none;
+}
+.cc .cc-vrvp-bar {
+  fill: var(--busy);
+  opacity: 0.34;
+}
+.cc .cc-vrvp-poc {
+  fill: var(--accent);
+  opacity: 0.78;
+}
+.cc .cc-vrvp-line {
+  stroke: var(--accent);
+  opacity: 0.65;
+  stroke-dasharray: 5 4;
+}
+.cc .cc-vrvp-label,
+.cc .cc-vrvp-hover {
+  font: 10px var(--mono);
+  fill: var(--accent-2);
+  paint-order: stroke;
+  stroke: var(--panel);
+  stroke-width: 3px;
+}
+.cc .cc-vrvp-hover {
+  fill: var(--busy);
+}
+
 /* volume bars in the band under the price scale */
 .cc .cc-vol {
   opacity: 0.4;
@@ -1163,7 +1193,8 @@ ol.news-fns li {
   align-items: center;
   gap: 2px;
 }
-.period-btn {
+.period-btn,
+.vrvp-btn {
   font: 11px/1 var(--mono);
   color: var(--muted);
   background: transparent;
@@ -1172,10 +1203,12 @@ ol.news-fns li {
   padding: 4px 7px;
   cursor: pointer;
 }
-.period-btn:hover {
+.period-btn:hover,
+.vrvp-btn:hover {
   color: var(--accent-2);
 }
-.period-btn.on {
+.period-btn.on,
+.vrvp-btn[aria-pressed="true"] {
   color: var(--accent-2);
   border-color: #43301f;
   background: #1c1410;
@@ -1603,6 +1636,7 @@ ol.news-fns li {
     padding: 8px 13px 6px;
   }
   .period-btn,
+  .vrvp-btn,
   .line-tool-btn {
     padding: 7px 9px;
     font-size: 12px;
@@ -1635,5 +1669,24 @@ ol.news-fns li {
   .news-side .filing-row {
     padding-top: 8px;
     padding-bottom: 8px;
+  }
+}
+
+/* Keep both chart tools beside the title and the periods on their own row. */
+@media (max-width: 540px) {
+  [data-chart-title] {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .period-btns {
+    order: 1;
+    flex-basis: 100%;
+    justify-content: space-between;
+  }
+  .period-btn {
+    padding-inline: 4px;
   }
 }

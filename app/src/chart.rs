@@ -12,6 +12,8 @@ use wasm_bindgen::JsCast;
 
 use crate::fmt;
 
+pub(crate) mod vrvp;
+
 /// One candlestick period button: the label on the button and the
 /// (range, interval) pair sent to the server.
 pub struct Period {
@@ -179,6 +181,12 @@ struct View {
     phi: f64,
 }
 
+impl View {
+    fn price_y(&self, price: f64, height: f64) -> f64 {
+        MT + (self.phi - price) / (self.phi - self.plo).max(f64::EPSILON) * height
+    }
+}
+
 thread_local! {
     static VIEW: std::cell::RefCell<Option<View>> = std::cell::RefCell::new(None);
 }
@@ -284,6 +292,7 @@ struct Cross {
     xbg: JsValue,
     xlab: JsValue,
     ohlc: JsValue,
+    profile: JsValue,
 }
 
 thread_local! {
@@ -507,6 +516,7 @@ pub fn tick_last(sym: &str, price: f64) {
         }
         let last = pl.cs.len() - 1;
         let c = &mut pl.cs[last];
+        let extended = price > c.h || price < c.l;
         c.c = price;
         if price > c.h {
             c.h = price;
@@ -514,9 +524,9 @@ pub fn tick_last(sym: &str, price: f64) {
         if price < c.l {
             c.l = price;
         }
-        Some((c.o, c.h, c.l))
+        Some((c.o, c.h, c.l, extended))
     });
-    let Some((o, h, l)) = folded else {
+    let Some((o, h, l, extended)) = folded else {
         return;
     };
     // the y scale is the chart's visible price window; a tick that leaves
@@ -529,8 +539,7 @@ pub fn tick_last(sym: &str, price: f64) {
     }
 
     let ph_price = (H - MT - MB) * VOL_FRAC;
-    let span = (view.phi - view.plo).max(f64::EPSILON);
-    let y = |p: f64| MT + (view.phi - p) / span * ph_price;
+    let y = |p: f64| view.price_y(p, ph_price);
 
     // the last candle in place: wick line + body rect, the same nodes the
     // draw pass wrote — the class flips if the live close crossed the open.
@@ -538,6 +547,10 @@ pub fn tick_last(sym: &str, price: f64) {
     // -last marker); a scrolled-off candle repaints on the next view change.
     let cls = if price >= o { "cc-up" } else { "cc-dn" };
     if let Some(wick) = js::query(".cc-w-last") {
+        // A close inside the wick leaves the volume allocation unchanged.
+        if extended && vrvp::enabled() {
+            vrvp::refresh();
+        }
         js::set_attr(&wick, "class", &format!("cc-w {cls} cc-w-last"));
         js::set_attr(&wick, "y1", &num(y(h)));
         js::set_attr(&wick, "y2", &num(y(l)));
@@ -2263,14 +2276,12 @@ fn build_svg(cs: &[Candle], view: View) -> String {
     let ph_price = ph * VOL_FRAC;
     let step = view_step(&view);
     let bw = (step * 0.62).max(1.5);
-    let span = (view.phi - view.plo).max(f64::EPSILON);
-    let y = |p: f64| MT + (view.phi - p) / span * ph_price;
+    let y = |p: f64| view.price_y(p, ph_price);
     let x_of = |i: f64| ML + step * (i - view.offset) + step / 2.0;
 
     // visible candle window [i0, i1); edge candles that overhang the
     // margins are clipped by the plot clipPath below
-    let i0 = (view.offset.floor().clamp(0.0, n as f64)) as usize;
-    let i1 = ((view.offset + view.count).ceil().clamp(0.0, n as f64)) as usize;
+    let (i0, i1) = visible_range(cs, &view);
 
     let mut s = String::with_capacity(2048 + (i1 - i0) * 170);
     s.push_str(&format!(
@@ -2306,6 +2317,11 @@ fn build_svg(cs: &[Candle], view: View) -> String {
             lab = fmt::price(p)
         ));
     }
+
+    // The price histogram stays behind candles, drawings and the crosshair.
+    s.push_str("<g class=\"cc-vrvp\">");
+    vrvp::draw(&mut s, &cs[i0..i1], view, ph_price);
+    s.push_str("</g>");
 
     // candles: wick line + body rect, green up / red down. The last
     // candle carries a -last marker so tick_last finds it even when the
@@ -2500,6 +2516,7 @@ fn build_svg(cs: &[Candle], view: View) -> String {
     s.push_str(&format!(
         "<text class=\"cc-ohlc\" x=\"{:.1}\" y=\"{:.1}\"></text>\
          <g class=\"cc-cross\" style=\"display:none\">\
+         <text class=\"cc-vrvp-hover\" x=\"{profile_x}\" y=\"{profile_y}\" text-anchor=\"end\"/>\
          <line class=\"cc-cross-h\"/>\
          <line class=\"cc-cross-v\"/>\
          <rect class=\"cc-cross-bg cc-ybg\" rx=\"3\"/>\
@@ -2512,7 +2529,9 @@ fn build_svg(cs: &[Candle], view: View) -> String {
         W - MR + 6.0,
         // baseline centered in the x chip (chip y=H-24, h=15 → center
         // H-16.5; +3.5 puts 10px caps symmetric in it, like the y chips)
-        H - 13.0
+        H - 13.0,
+        profile_x = W - MR - 125.0,
+        profile_y = MT + 2.0,
     ));
 
     // the range tooltip — topmost layer
@@ -2591,6 +2610,7 @@ fn bind_crosshair() {
         xbg: pick(".cc-xbg"),
         xlab: pick(".cc-xlab"),
         ohlc: pick(".cc-ohlc"),
+        profile: pick(".cc-vrvp-hover"),
     };
     if let Some(plot) = PLOT.with(|p| p.borrow().clone()) {
         if !plot.cs.is_empty() {
@@ -2796,6 +2816,7 @@ fn on_move_client(cx: f64, cy: f64, shift: bool) {
     js::set_attr(&cross.ybg, "height", &num(16.0));
     js::set_attr(&cross.ylab, "y", &num(y + 3.5));
     js::set_text(&cross.ylab, &fmt::price(price));
+    vrvp::hover(&cross.profile, if y <= MT + ph_price { price } else { f64::NAN });
     js::set_attr(&cross.xbg, "x", &num(cx - 38.0));
     js::set_attr(&cross.xbg, "y", &num(H - 24.0));
     js::set_attr(&cross.xbg, "width", &num(76.0));

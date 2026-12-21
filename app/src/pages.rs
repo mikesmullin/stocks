@@ -120,6 +120,10 @@ fn route_methods(d: &mut Def) {
         crate::chart::set_period(&key);
         JsValue::UNDEFINED
     });
+    d.method("toggleVRVP", |_this, _args| {
+        crate::chart::vrvp::toggle();
+        JsValue::UNDEFINED
+    });
     // line tool: toggle click-to-draw on the chart
     d.method("toggleLineTool", |_this, _args| {
         crate::chart::toggle_line_tool();
@@ -200,6 +204,13 @@ fn chart_card() -> Node {
                         })
                         .collect(),
                 ),
+                m("button")
+                    .class("vrvp-btn")
+                    .attr("type", "button")
+                    .attr("aria-pressed", if crate::chart::vrvp::enabled() { "true" } else { "false" })
+                    .attr("title", "Visible Range Volume Profile · Estimated volume by price from visible candles. Amber marks the point of control (POC), the busiest price band.")
+                    .child(lit("VRVP"))
+                    .on("click", "toggleVRVP()"),
                 // line tool: toggles click-to-draw on the chart
                 m("button")
                     .class(if crate::chart::line_tool_on() {
