@@ -837,6 +837,12 @@ ol.news-fns li {
   overscroll-behavior: contain;
 }
 
+/* Bring the favorite column closer to the card edge without moving the
+   sidebar title or the content below the watchlist. */
+.pane-top .qrows {
+  margin-left: -19px;
+}
+
 /* ── scrollbars: dark, thin, rounded, arrow-less (apple style) ───────── */
 
 /* The standard `scrollbar-width` / `scrollbar-color` properties must stay at
@@ -1106,8 +1112,8 @@ ol.news-fns li {
   /* symbol flexible; fixed numeric widths keep LAST / CHG / CHG% in even,
      aligned columns; the × leaves the grid flow (absolute) and lives in a
      reserved right padding zone, so no gap sits after CHG% when it hides */
-  grid-template-columns: minmax(56px, 1fr) 54px 42px 48px;
-  gap: 10px;
+  grid-template-columns: 11px minmax(56px, 1fr) 54px 42px 48px;
+  column-gap: 10px;
   align-items: center;
 }
 
@@ -1188,6 +1194,30 @@ ol.news-fns li {
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+/* Reserve the star's space even when it is hidden. */
+.q-favorite {
+  flex: none;
+  width: 16px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.qrow:hover .q-favorite,
+.q-favorite:focus-visible,
+.q-favorite[aria-pressed="true"] {
+  opacity: 1;
+}
+
+.q-favorite[aria-pressed="true"] {
+  color: var(--mjs-yellow);
 }
 
 /* tradingview logo artwork; hidden until /api/logo answers */
@@ -1652,6 +1682,9 @@ ol.news-fns li {
   .qrow {
     padding-top: 11px;
     padding-bottom: 11px;
+  }
+  .q-favorite {
+    opacity: 1;
   }
   .q-x {
     opacity: 0.6;
