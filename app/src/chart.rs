@@ -154,6 +154,16 @@ struct Candle {
     v: f64,
 }
 
+/// Fold a real quote into the latest candle before drawing it.
+fn fold_quote(candles: &mut [Candle], price: f64) -> bool {
+    if !price.is_finite() || price <= 0.0 { return false; }
+    let Some(c) = candles.last_mut() else { return false; };
+    c.c = price;
+    c.h = c.h.max(price);
+    c.l = c.l.min(price);
+    true
+}
+
 /// The charted candles and the symbol they belong to. The y scale lives
 /// in the view (see `View`); the symbol lets the live-tick folding check
 /// it, so a tick can't fold into a stale chart's candles while a fetch
@@ -188,6 +198,7 @@ thread_local! {
     static VIEW: std::cell::RefCell<Option<View>> = std::cell::RefCell::new(None);
     static MA: std::cell::RefCell<(String, Vec<(i64, Option<f64>, Option<f64>)>)> = std::cell::RefCell::new((String::new(), Vec::new()));
     static MA_REQUEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CHART_REQUEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Rolling averages of daily closes, available only after a full window.
@@ -221,6 +232,15 @@ fn average_at(averages: &[(i64, Option<f64>, Option<f64>)], t: i64) -> (Option<f
 #[cfg(test)]
 mod moving_average_tests {
     use super::daily_averages;
+
+    #[test]
+    fn cached_quote_updates_last_candle_before_paint() {
+        let mut candles = vec![super::Candle { t: 1, o: 10.0, h: 11.0, l: 9.0, c: 10.0, v: 1.0 }];
+        assert!(super::fold_quote(&mut candles, 12.0));
+        assert_eq!((candles[0].c, candles[0].h, candles[0].l), (12.0, 12.0, 9.0));
+        assert!(!super::fold_quote(&mut candles, 0.0));
+        assert_eq!(candles[0].c, 12.0);
+    }
 
     #[test]
     fn requires_full_window_and_rolls_forward() {
@@ -470,15 +490,27 @@ pub fn load(sym: &str) {
     set_html("<p class=\"muted chart-note\">loading candles…</p>");
 
     let (p_range, p_interval) = current_period();
-    load_chart_candles(sym.to_string(), p_range, p_interval, request, true, false);
+    let chart_request = CHART_REQUEST.with(|n| { let next = n.get().wrapping_add(1); n.set(next); next });
+    load_chart_candles(sym.to_string(), p_range, p_interval, chart_request, true, false, false);
+}
+
+/// Fetch fresh candles for the selected period, keeping the current view visible.
+pub fn refresh() {
+    let sym = title_sym();
+    if sym.is_empty() { return; }
+    let (range, interval) = current_period();
+    let request = CHART_REQUEST.with(|n| { let next = n.get().wrapping_add(1); n.set(next); next });
+    let painted = PLOT.with(|p| p.borrow().as_ref().is_some_and(|p| p.sym == sym));
+    load_chart_candles(sym, range, interval, request, false, painted, true);
 }
 
 /// Paint the stored series before requesting its normal refresh.
-fn load_chart_candles(owned: String, p_range: String, p_interval: String, request: u32, cached: bool, painted: bool) {
-    let path = format!("/api/candles?symbol={owned}&range={p_range}&interval={p_interval}{}", if cached { "&cached=1" } else { "" });
+fn load_chart_candles(owned: String, p_range: String, p_interval: String, request: u32, cached: bool, painted: bool, refresh: bool) {
+    let mode = if refresh { "&refresh=1" } else if cached { "&cached=1" } else { "" };
+    let path = format!("/api/candles?symbol={owned}&range={p_range}&interval={p_interval}{mode}");
     rustex1_kit::api::get(&path, None, move |v| {
         let sym = owned.as_str();
-        if WANTED.with(|w| *w.borrow() != sym) || MA_REQUEST.with(|n| n.get() != request) {
+        if WANTED.with(|w| *w.borrow() != sym) || CHART_REQUEST.with(|n| n.get() != request) {
             return;
         }
         let err = js::get_str(&v, "error");
@@ -486,7 +518,7 @@ fn load_chart_candles(owned: String, p_range: String, p_interval: String, reques
         let list = candles.dyn_ref::<js_sys::Array>();
         if list.is_none_or(|list| list.length() == 0) {
             if cached {
-                load_chart_candles(owned.clone(), p_range.clone(), p_interval.clone(), request, false, false);
+                load_chart_candles(owned.clone(), p_range.clone(), p_interval.clone(), request, false, false, false);
             } else if !painted {
                 fail(&err);
             }
@@ -504,6 +536,11 @@ fn load_chart_candles(owned: String, p_range: String, p_interval: String, reques
                 c: js::get_num(&c, "c"),
                 v: js::get_num(&c, "v"),
             });
+        }
+        if let Some(price) = crate::sse::latest_price(sym) {
+            if fold_quote(&mut cs, price) {
+                TICKED.with(|t| t.set(price));
+            }
         }
         let demo = js::flag(&v, "demo", false);
         load_lines(sym);
@@ -527,12 +564,6 @@ fn load_chart_candles(owned: String, p_range: String, p_interval: String, reques
             })
         });
         bind_crosshair();
-        // fold the latest known quote into the last candle right away —
-        // the next SSE tick would do it within a second, but the chart
-        // should not paint a stale last candle in the meantime
-        if let Some(price) = crate::sse::latest_price(sym) {
-            tick_last(sym, price);
-        }
         // which source served this chart (tradingview / cache / demo)
         if let Some(el) = js::query("[data-chart-source]") {
             js::set_text(&el, &js::get_str(&v, "source"));
@@ -541,7 +572,7 @@ fn load_chart_candles(owned: String, p_range: String, p_interval: String, reques
             session::toast(&format!("candles: {err}"), if demo { "warn" } else { "err" });
         }
         if cached {
-            load_chart_candles(owned.clone(), p_range.clone(), p_interval.clone(), request, false, true);
+            load_chart_candles(owned.clone(), p_range.clone(), p_interval.clone(), request, false, true, false);
         }
     });
 }

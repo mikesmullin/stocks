@@ -79,7 +79,9 @@ fn main() {
         }
         let range = req.param("range").unwrap_or_default();
         let interval = req.param("interval").unwrap_or_default();
-        if req.param("cached").as_deref() == Some("1") {
+        if req.param("refresh").as_deref() == Some("1") {
+            candles::refresh(&candle_cache, &sym, &range, &interval)
+        } else if req.param("cached").as_deref() == Some("1") {
             candles::stored_only(&candle_cache, &sym, &range, &interval)
         } else {
             candles::handle(&candle_cache, &sym, &range, &interval)

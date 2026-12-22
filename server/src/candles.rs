@@ -140,6 +140,13 @@ impl Cache {
         self.cached(sym, u128::MAX)
     }
 
+    /// Expire an entry while retaining its bars for the outage fallback.
+    pub fn expire(&self, sym: &str) {
+        let _ = self.with_db(|c| {
+            c.execute("UPDATE candles SET fetched_ms = 0 WHERE symbol = ?1", params![sym])
+        });
+    }
+
     pub fn put(&self, sym: &str, v: &Value) {
         let _ = self.with_db(|c| {
             c.execute(
@@ -179,12 +186,24 @@ pub fn stored_only(cache: &Cache, sym: &str, range: &str, interval: &str) -> Val
 }
 
 pub fn handle(cache: &Cache, sym: &str, range: &str, interval: &str) -> Value {
+    handle_request(cache, sym, range, interval, false)
+}
+
+/// Bypass the cached entry and replace it after a successful upstream fetch.
+pub fn refresh(cache: &Cache, sym: &str, range: &str, interval: &str) -> Value {
+    handle_request(cache, sym, range, interval, true)
+}
+
+fn handle_request(cache: &Cache, sym: &str, range: &str, interval: &str, refresh: bool) -> Value {
     let range = if range.is_empty() { "3mo" } else { range };
     let interval = if interval.is_empty() { "1h" } else { interval };
     let key = format!("{sym}|{range}|{interval}");
     let (resolution, bars) = period_params(range, interval);
+    if refresh {
+        cache.expire(&key);
+    }
 
-    if let Some(v) = cache.cached(&key, TTL_MS) {
+    if let Some(v) = (!refresh).then(|| cache.cached(&key, TTL_MS)).flatten() {
         // Long chart ranges stay cached for the full week. Keep the moving
         // average history current with its existing small daily delta.
         if range == "ma" && interval == "1d" {

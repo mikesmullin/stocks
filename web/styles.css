@@ -1300,6 +1300,19 @@ ol.news-fns li {
   background: #1c1410;
 }
 
+/* Refresh the current symbol and period without changing the chart view. */
+.chart-refresh {
+  padding: 4px 7px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.chart-refresh:hover {
+  color: var(--accent-2);
+}
+
 /* the line-tool toggle, same segmented-control idiom as the periods */
 .line-tool-btn {
   font: 11px/1 var(--mono);
@@ -1712,7 +1725,8 @@ ol.news-fns li {
   }
   .period-btn,
   .vrvp-btn,
-  .line-tool-btn {
+  .line-tool-btn,
+  .chart-refresh {
     padding: 7px 9px;
     font-size: 12px;
   }

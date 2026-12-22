@@ -124,6 +124,10 @@ fn route_methods(d: &mut Def) {
         crate::chart::set_period(&key);
         JsValue::UNDEFINED
     });
+    d.method("refreshChart", |_this, _args| {
+        crate::chart::refresh();
+        JsValue::UNDEFINED
+    });
     d.method("toggleVRVP", |_this, _args| {
         crate::chart::vrvp::toggle();
         JsValue::UNDEFINED
@@ -226,6 +230,13 @@ fn chart_card() -> Node {
                     .attr("title", "line tool")
                     .kids(vec![m("i").class("ph ph-line-segment")])
                     .on("click", "toggleLineTool()"),
+                m("button")
+                    .class("chart-refresh")
+                    .attr("type", "button")
+                    .attr("title", "refresh candles")
+                    .attr("aria-label", "refresh candles")
+                    .kids(vec![Node::icon("arrows-clockwise")])
+                    .on("click", "refreshChart()"),
             ]),
             m("div").class("chart").attr("data-chart", "").child(lit("")),
         ])
