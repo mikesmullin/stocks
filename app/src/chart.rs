@@ -187,6 +187,7 @@ impl View {
 thread_local! {
     static VIEW: std::cell::RefCell<Option<View>> = std::cell::RefCell::new(None);
     static MA: std::cell::RefCell<(String, Vec<(i64, Option<f64>, Option<f64>)>)> = std::cell::RefCell::new((String::new(), Vec::new()));
+    static MA_REQUEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Rolling averages of daily closes, available only after a full window.
@@ -425,6 +426,35 @@ fn name_of(sym: &str) -> Option<String> {
     NAMES.with(|n| n.borrow().get(sym).cloned())
 }
 
+/// Paint stored daily history first, then let the usual candle fetch refresh it.
+fn load_averages(sym: String, request: u32, cached: bool) {
+    let path = format!("/api/candles?symbol={sym}&range=ma&interval=1d{}", if cached { "&cached=1" } else { "" });
+    rustex1_kit::api::get(&path, None, move |v| {
+        if WANTED.with(|w| *w.borrow() != sym) || MA_REQUEST.with(|n| n.get() != request) { return; }
+        if !js::flag(&v, "demo", false) {
+            let candles = js::get(&v, "candles");
+            if let Some(list) = candles.dyn_ref::<js_sys::Array>() {
+                if list.length() > 0 {
+                    let closes: Vec<_> = (0..list.length()).map(|i| {
+                        let c = list.get(i);
+                        (js::get_num(&c, "t") as i64, js::get_num(&c, "c"))
+                    }).collect();
+                    MA.with(|m| *m.borrow_mut() = (sym.clone(), daily_averages(&closes)));
+                    if PLOT.with(|p| p.borrow().as_ref().is_some_and(|p| p.sym == sym)) {
+                        PLOT.with(|p| {
+                            if let Some(plot) = p.borrow().as_ref() {
+                                set_view(apply_auto_price(&plot.cs, current_view(&plot.cs)));
+                            }
+                        });
+                        repaint();
+                    }
+                }
+            }
+        }
+        if cached { load_averages(sym.clone(), request, false); }
+    });
+}
+
 /// Fetch and paint the chart for `sym`. Empty sym clears the panel.
 pub fn load(sym: &str) {
     // a symbol swap wipes the chart's DOM — the range tool's nodes go
@@ -440,26 +470,8 @@ pub fn load(sym: &str) {
     }
     WANTED.with(|w| *w.borrow_mut() = sym.to_string());
     MA.with(|m| *m.borrow_mut() = (sym.to_string(), Vec::new()));
-    let ma_sym = sym.to_string();
-    let ma_path = format!("/api/candles?symbol={sym}&range=ma&interval=1d");
-    rustex1_kit::api::get(&ma_path, None, move |v| {
-        if WANTED.with(|w| *w.borrow() != ma_sym) || js::flag(&v, "demo", false) { return; }
-        let candles = js::get(&v, "candles");
-        let Some(list) = candles.dyn_ref::<js_sys::Array>() else { return; };
-        let closes: Vec<_> = (0..list.length()).map(|i| {
-            let c = list.get(i);
-            (js::get_num(&c, "t") as i64, js::get_num(&c, "c"))
-        }).collect();
-        MA.with(|m| *m.borrow_mut() = (ma_sym.clone(), daily_averages(&closes)));
-        if PLOT.with(|p| p.borrow().as_ref().is_some_and(|p| p.sym == ma_sym)) {
-            PLOT.with(|p| {
-                if let Some(plot) = p.borrow().as_ref() {
-                    set_view(apply_auto_price(&plot.cs, current_view(&plot.cs)));
-                }
-            });
-            repaint();
-        }
-    });
+    let request = MA_REQUEST.with(|n| { let next = n.get().wrapping_add(1); n.set(next); next });
+    load_averages(sym.to_string(), request, true);
     TICKED.with(|t| t.set(f64::NAN));
     set_title(&name_of(sym).unwrap_or_else(|| sym.to_string()));
     crate::logo::ensure_title(sym);

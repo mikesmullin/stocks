@@ -168,6 +168,14 @@ fn cooled(fail_at: u64, now: u128) -> bool {
     (now as u64).saturating_sub(fail_at) < FAIL_COOLDOWN_MS
 }
 
+/// Return stored candles without waiting for an upstream refresh.
+pub fn stored_only(cache: &Cache, sym: &str, range: &str, interval: &str) -> Value {
+    let range = if range.is_empty() { "3mo" } else { range };
+    let interval = if interval.is_empty() { "1h" } else { interval };
+    cache.stored(&format!("{sym}|{range}|{interval}"))
+        .unwrap_or_else(|| json!({ "symbol": sym, "candles": [] }))
+}
+
 pub fn handle(cache: &Cache, sym: &str, range: &str, interval: &str) -> Value {
     let range = if range.is_empty() { "3mo" } else { range };
     let interval = if interval.is_empty() { "1h" } else { interval };

@@ -66,7 +66,6 @@ fn main() {
     });
 
     // Daily candlestick history for the chart (cached server-side).
-    let cache = Arc::clone(&candle_cache);
     server = server.api("/api/candles", move |_state, req| {
         let sym = quotes::parse_symbols(&req.param("symbol").unwrap_or_default())
             .into_iter()
@@ -80,7 +79,11 @@ fn main() {
         }
         let range = req.param("range").unwrap_or_default();
         let interval = req.param("interval").unwrap_or_default();
-        candles::handle(&candle_cache, &sym, &range, &interval)
+        if req.param("cached").as_deref() == Some("1") {
+            candles::stored_only(&candle_cache, &sym, &range, &interval)
+        } else {
+            candles::handle(&candle_cache, &sym, &range, &interval)
+        }
     });
 
     // Same data as plain JSON, for curl and for debugging the feed without
