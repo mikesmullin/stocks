@@ -582,7 +582,44 @@ ol.news-fns li {
   font-size: 13px;
 }
 
-/* the note's leading glyphs (spinner + robot while fetching) */
+/* the article's loading illustration (app/src/robot_sherlock.svg), centred
+   in the scroll area */
+.news-body:has(> .news-loading) {
+  box-sizing: border-box;
+  min-height: 100%;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* the follow-up thread waits for its article: left in, it adds a
+   scrollbar and pushes the illustration off centre */
+.news-body:has(> .news-loading) + .ask-log {
+  display: none;
+}
+
+/* a cached article answers in milliseconds: the short delay keeps the
+   robot from flashing by on those */
+.news-loading {
+  animation: news-loading-in 0.25s ease-out 0.15s both;
+}
+
+/* half strength: a watermark on the page, not a foreground picture */
+.news-loading svg {
+  opacity: 0.5;
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+@keyframes news-loading-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* the note's leading glyphs */
 .news-note .ph {
   margin-right: 6px;
   font-size: 15px;

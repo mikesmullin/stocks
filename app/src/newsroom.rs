@@ -419,6 +419,11 @@ fn set_side(el: &JsValue, html: &str) {
     js::set(el, "innerHTML", &JsValue::from_str(html));
 }
 
+/// The loading loop shown while the agent reads the page: a self-contained
+/// svg (its own keyframes, `rs-` prefixed), inlined so it inherits the
+/// theme's `--text` / `--accent` / `--panel`.
+const ROBOT_SHERLOCK: &str = include_str!("robot_sherlock.svg");
+
 /// Fetch and render the article for `url`.
 pub fn load(url: &str, title: &str) {
     if url.is_empty() {
@@ -428,9 +433,9 @@ pub fn load(url: &str, title: &str) {
     // an article takes the pane back from any open filing
     FILING_URL.with(|f| *f.borrow_mut() = String::new());
     mark_filings_active();
-    set_note(
-        "<i class=\"ph ph-circle-notch ph-spin\"></i><i class=\"ph ph-robot\"></i>fetching article…",
-    );
+    set_html(&format!(
+        "<div class=\"news-loading\" role=\"status\" aria-label=\"fetching article\">{ROBOT_SHERLOCK}</div>"
+    ));
     mark_active();
 
     let enc = |s: &str| {
