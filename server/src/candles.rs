@@ -7,9 +7,8 @@
 //!      symbol-search + alias table the quotes use, so the chart and the
 //!      quote always describe the same instrument
 //!   2. **sqlite cache** — symbol → payload + fetch timestamp, trustworthy
-//!      for a week; inside the week a missing recent session is filled by a
-//!      **delta** fetch (a small recent window merged over the cached bars),
-//!      so the full history is fetched at most once per week per symbol
+//!      for a week; the moving-average history can receive a small daily
+//!      delta, while longer chart periods use their cached bars for the week
 //!   3. **demo** — labelled synthetic candles, opt-in only
 //!      (STOCK_DEMO_FALLBACK=1); by default a cold database with the
 //!      source down shows an empty chart plus the error line
@@ -50,6 +49,9 @@ fn period_params(range: &str, interval: &str) -> (&'static str, usize) {
     match (range, interval) {
         ("ma", "1d") => ("1D", 6000),
         ("1d", "1m") => ("1", 390),
+        ("1mo", "1d") => ("1D", 22),
+        ("3mo", "1d") => ("1D", 65),
+        ("6mo", "1d") => ("1D", 130),
         ("5d", "5m") => ("5", 390),
         ("1mo", "30m") => ("30", 280),
         ("3mo", "1h") => ("60", 420),
@@ -183,9 +185,9 @@ pub fn handle(cache: &Cache, sym: &str, range: &str, interval: &str) -> Value {
     let (resolution, bars) = period_params(range, interval);
 
     if let Some(v) = cache.cached(&key, TTL_MS) {
-        // Cache is inside the week: daily bars refresh only the missing recent
-        // sessions (the delta window); other intervals are served as-is.
-        if interval == "1d" {
+        // Long chart ranges stay cached for the full week. Keep the moving
+        // average history current with its existing small daily delta.
+        if range == "ma" && interval == "1d" {
             return maybe_delta(cache, sym, &key, &v, resolution).unwrap_or(v);
         }
         return v;
@@ -414,6 +416,13 @@ fn demo_candles(sym: &str) -> Vec<Candle> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_ranges_request_daily_bars() {
+        assert_eq!(super::period_params("1mo", "1d"), ("1D", 22));
+        assert_eq!(super::period_params("3mo", "1d"), ("1D", 65));
+        assert_eq!(super::period_params("6mo", "1d"), ("1D", 130));
+    }
+
     use super::*;
 
     fn bar(t: i64, o: f64, h: f64, l: f64, c: f64) -> Candle {

@@ -22,14 +22,14 @@ pub struct Period {
     pub interval: &'static str,
 }
 
-/// The period buttons, in display order. The default chart (3M · 1H) is
+/// The period buttons, in display order. The default chart (3M · 1D) is
 /// the 3M button — the selection when nothing is persisted.
 pub const PERIODS: &[Period] = &[
     Period { key: "1D",  range: "1d",  interval: "1m" },
     Period { key: "5D",  range: "5d",  interval: "5m" },
-    Period { key: "1M",  range: "1mo", interval: "30m" },
-    Period { key: "3M",  range: "3mo", interval: "1h" },
-    Period { key: "6M",  range: "6mo", interval: "2h" },
+    Period { key: "1M",  range: "1mo", interval: "1d" },
+    Period { key: "3M",  range: "3mo", interval: "1d" },
+    Period { key: "6M",  range: "6mo", interval: "1d" },
     Period { key: "YTD", range: "ytd", interval: "1d" },
     Period { key: "1Y",  range: "1y",  interval: "1d" },
     Period { key: "5Y",  range: "5y",  interval: "1w" },
@@ -85,7 +85,7 @@ pub fn current_period() -> (String, String) {
     let key = period_key();
     match PERIODS.iter().find(|p| p.key == key) {
         Some(p) => (p.range.to_string(), p.interval.to_string()),
-        None => ("3mo".to_string(), "1h".to_string()),
+        None => ("3mo".to_string(), "1d".to_string()),
     }
 }
 
@@ -317,17 +317,7 @@ fn apply_auto_price(cs: &[Candle], mut v: View) -> View {
     if PRICE_AUTO.with(|a| a.get()) {
         let (i0, i1) = visible_range(cs, &v);
         if i1 > i0 {
-            let (mut lo, mut hi) = range(&cs[i0..i1]);
-            MA.with(|m| {
-                let averages = m.borrow();
-                for c in &cs[i0..i1] {
-                    let (a, b) = average_at(&averages.1, c.t);
-                    for value in [a, b].into_iter().flatten() {
-                        lo = lo.min(value);
-                        hi = hi.max(value);
-                    }
-                }
-            });
+            let (lo, hi) = range(&cs[i0..i1]);
             v.plo = lo;
             v.phi = hi;
         }
@@ -469,6 +459,7 @@ pub fn load(sym: &str) {
         return;
     }
     WANTED.with(|w| *w.borrow_mut() = sym.to_string());
+    PLOT.with(|p| *p.borrow_mut() = None);
     MA.with(|m| *m.borrow_mut() = (sym.to_string(), Vec::new()));
     let request = MA_REQUEST.with(|n| { let next = n.get().wrapping_add(1); n.set(next); next });
     load_averages(sym.to_string(), request, true);
@@ -479,24 +470,29 @@ pub fn load(sym: &str) {
     set_html("<p class=\"muted chart-note\">loading candles…</p>");
 
     let (p_range, p_interval) = current_period();
-    let path = format!("/api/candles?symbol={sym}&range={p_range}&interval={p_interval}");
-    let owned = sym.to_string();
+    load_chart_candles(sym.to_string(), p_range, p_interval, request, true, false);
+}
+
+/// Paint the stored series before requesting its normal refresh.
+fn load_chart_candles(owned: String, p_range: String, p_interval: String, request: u32, cached: bool, painted: bool) {
+    let path = format!("/api/candles?symbol={owned}&range={p_range}&interval={p_interval}{}", if cached { "&cached=1" } else { "" });
     rustex1_kit::api::get(&path, None, move |v| {
         let sym = owned.as_str();
-        // a newer load() may have superseded this response
-        if WANTED.with(|w| *w.borrow() != sym) || current_period() != (p_range.clone(), p_interval.clone()) {
+        if WANTED.with(|w| *w.borrow() != sym) || MA_REQUEST.with(|n| n.get() != request) {
             return;
         }
         let err = js::get_str(&v, "error");
         let candles = js::get(&v, "candles");
-        let Some(list) = candles.dyn_ref::<js_sys::Array>() else {
-            fail(&err);
-            return;
-        };
-        if list.length() == 0 {
-            fail(&err);
+        let list = candles.dyn_ref::<js_sys::Array>();
+        if list.is_none_or(|list| list.length() == 0) {
+            if cached {
+                load_chart_candles(owned.clone(), p_range.clone(), p_interval.clone(), request, false, false);
+            } else if !painted {
+                fail(&err);
+            }
             return;
         }
+        let list = list.unwrap();
         let mut cs = Vec::with_capacity(list.length() as usize);
         for i in 0..list.length() {
             let c = list.get(i);
@@ -511,7 +507,11 @@ pub fn load(sym: &str) {
         }
         let demo = js::flag(&v, "demo", false);
         load_lines(sym);
-        let view = apply_auto_price(&cs, restore_view(&cs, sym));
+        let view = if painted {
+            apply_auto_price(&cs, clamp_view(&current_view(&cs), cs.len()))
+        } else {
+            apply_auto_price(&cs, restore_view(&cs, sym))
+        };
         set_view(view);
         let svg = build_svg(&cs, view);
         let html = if demo {
@@ -539,6 +539,9 @@ pub fn load(sym: &str) {
         }
         if !err.is_empty() {
             session::toast(&format!("candles: {err}"), if demo { "warn" } else { "err" });
+        }
+        if cached {
+            load_chart_candles(owned.clone(), p_range.clone(), p_interval.clone(), request, false, true);
         }
     });
 }
@@ -1278,6 +1281,7 @@ fn range_key(ev: &JsValue) {
         if let Some(plot) = PLOT.with(|p| p.borrow().clone()) {
             if !plot.cs.is_empty() {
                 reset_view(&plot.cs);
+                persist_view();
                 repaint();
             }
         }
