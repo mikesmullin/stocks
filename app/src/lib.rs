@@ -56,8 +56,10 @@ impl App for Stock {
         // the badge's own `init` method normally arms the tick; this is a
         // belt-and-braces arm in case the kit ever skips component init
         perf_badge::ensure_tick();
-        // the URL mirrors the selection from the first paint on
-        store::persist(&store::selected());
+        // Keep a deep-linked symbol until the server watchlist can validate it.
+        if store::url_sym().is_empty() {
+            store::persist(&store::selected());
+        }
         // reconcile the in-memory list with the server-side sqlite board
         // (and migrate any legacy localStorage list once)
         store::sync_watchlist();

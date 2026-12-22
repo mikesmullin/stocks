@@ -179,7 +179,7 @@ fn home() -> JsValue {
 /// `chart.rs`, never by m-js. The panel stays in the DOM while the newsroom
 /// is up (only `hide`d), so the painted SVG survives the visit.
 fn chart_card() -> Node {
-    let active = crate::chart::period_key_for(&crate::store::selected());
+    let active = crate::chart::period_key();
     m("section")
         .bind("class", "'card chart-card' + (isNews() ? ' hide' : '')")
         .kids(vec![

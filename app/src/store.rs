@@ -498,7 +498,10 @@ fn apply_server_list(syms: Vec<String>) {
     let arr_js: JsValue = arr.into();
     js::set(&this, "tickers", &arr_js);
 
-    let new_sel = if syms.contains(&old_sel) {
+    let want = url_sym();
+    let new_sel = if !want.is_empty() && syms.contains(&want) {
+        want
+    } else if syms.contains(&old_sel) {
         old_sel
     } else {
         syms.first().cloned().unwrap_or_default()
@@ -510,11 +513,9 @@ fn apply_server_list(syms: Vec<String>) {
     if old_syms != syms {
         sse::reopen();
     }
-    // a ?s= in the URL still wins when the server list carries it
-    let want = url_sym();
-    if !want.is_empty() && syms.contains(&want) && js::get_str(&this, "selected") != want {
-        js::set_str(&this, "selected", &want);
-        follow(&want);
+    // Normalize an invalid deep link even when the selection did not change.
+    if url_sym() != new_sel {
+        persist(&new_sel);
     }
 }
 

@@ -64,28 +64,25 @@ pub fn period_desc(p: &Period) -> String {
     format!("{range} in {interval} intervals")
 }
 
-const PERIOD_LS_PREFIX: &str = "stock.chartPeriod.";
+const PERIOD_LS_KEY: &str = "stock.chartPeriod";
 const VIEW_LS_PREFIX: &str = "stock.chartView.";
 /// The default selection when nothing is persisted: the 3M button.
 const DEFAULT_PERIOD: &str = "3M";
 
-fn period_ls_key(sym: &str) -> String {
-    format!("{PERIOD_LS_PREFIX}{sym}")
-}
 fn view_ls_key(sym: &str) -> String {
     format!("{VIEW_LS_PREFIX}{sym}")
 }
 
-/// The persisted period key for `sym` (the default 3M when nothing is).
-pub fn period_key_for(sym: &str) -> String {
-    crate::store::ls_get_key(&period_ls_key(sym))
-        .filter(|k| !k.is_empty())
+/// The global persisted period key (3M when none is valid).
+pub fn period_key() -> String {
+    crate::store::ls_get_key(PERIOD_LS_KEY)
+        .filter(|k| PERIODS.iter().any(|p| p.key == k))
         .unwrap_or_else(|| DEFAULT_PERIOD.to_string())
 }
 
-/// (range, interval) for `sym`'s persisted period.
-pub fn current_period_for(sym: &str) -> (String, String) {
-    let key = period_key_for(sym);
+/// (range, interval) for the global persisted period.
+pub fn current_period() -> (String, String) {
+    let key = period_key();
     match PERIODS.iter().find(|p| p.key == key) {
         Some(p) => (p.range.to_string(), p.interval.to_string()),
         None => ("3mo".to_string(), "1h".to_string()),
@@ -107,11 +104,11 @@ fn repaint_period_buttons(key: &str) {
     }
 }
 
-/// Persist a period choice for the selected symbol, repaint the active
+/// Persist the global period choice, repaint the active
 /// button, and reload the chart at the new period.
 pub fn set_period(key: &str) {
     let sym = crate::store::selected();
-    crate::store::ls_set_key(&period_ls_key(&sym), key);
+    crate::store::ls_set_key(PERIOD_LS_KEY, key);
     repaint_period_buttons(key);
     load(&sym);
 }
@@ -466,16 +463,16 @@ pub fn load(sym: &str) {
     TICKED.with(|t| t.set(f64::NAN));
     set_title(&name_of(sym).unwrap_or_else(|| sym.to_string()));
     crate::logo::ensure_title(sym);
-    repaint_period_buttons(&period_key_for(sym));
+    repaint_period_buttons(&period_key());
     set_html("<p class=\"muted chart-note\">loading candles…</p>");
 
-    let (p_range, p_interval) = current_period_for(sym);
+    let (p_range, p_interval) = current_period();
     let path = format!("/api/candles?symbol={sym}&range={p_range}&interval={p_interval}");
     let owned = sym.to_string();
     rustex1_kit::api::get(&path, None, move |v| {
         let sym = owned.as_str();
         // a newer load() may have superseded this response
-        if WANTED.with(|w| *w.borrow() != sym) {
+        if WANTED.with(|w| *w.borrow() != sym) || current_period() != (p_range.clone(), p_interval.clone()) {
             return;
         }
         let err = js::get_str(&v, "error");
