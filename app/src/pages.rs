@@ -258,13 +258,6 @@ fn news_card() -> Node {
                             .attr("spellcheck", "false"),
                     ]),
                 ]),
-                // the symbol's headlines, right-hand rail of the card
-                m("div").class("news-side").kids(vec![
-                    m("div").class("news-side-head").child(lit("headlines")),
-                    m("div").attr("data-news-side", "").child(lit("")),
-                    m("div").class("news-side-head filings-head").child(lit("filings")),
-                    m("div").attr("data-filings", "").child(lit("")),
-                ]),
             ]),
         ])
 }
@@ -347,11 +340,21 @@ fn side() -> Node {
                 .on("pointerdown", "$store.watchlist.splitStart($event)"),
             // lower pane: metadata about the selected symbol
             m("div").class("pane-bottom").kids(vec![
-                m("div").class("card-title").kids(vec![
-                    Node::icon("info"),
-                    m("span").child(lit("info")),
+                m("div").class("pane-content").kids(vec![
+                    m("div").class("news-side").kids(vec![
+                        m("div").class("news-side-head").child(lit("headlines")),
+                        m("div").attr("data-news-side", "").child(lit("")),
+                        m("details").class("filings").kids(vec![
+                            m("summary").class("news-side-head filings-head").child(lit("filings")),
+                            m("div").class("filings-list").attr("data-filings", "").child(lit("")),
+                        ]),
+                    ]),
+                    m("div").class("card-title").kids(vec![
+                        Node::icon("info"),
+                        m("span").child(lit("info")),
+                    ]),
+                    m("div").class("info").attr("data-info", "").child(lit("")),
                 ]),
-                m("div").class("info").attr("data-info", "").child(lit("")),
             ]),
         ]),
     ])

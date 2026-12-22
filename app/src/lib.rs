@@ -49,6 +49,7 @@ impl App for Stock {
         newsroom::bind_ask();
         newsroom::bind_highlight();
         newsroom::load_headlines(&store::selected());
+        newsroom::load_filings(&store::selected());
         newsroom::watch_visible();
         // a persisted sort applies to the rows as soon as they render,
         // without waiting for the first tick

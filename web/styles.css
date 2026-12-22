@@ -445,13 +445,13 @@ ol.news-fns li {
 }
 
 .news-side {
-  flex: none;
-  width: 280px;
-  min-height: 0;
-  overflow-y: auto;
+  margin-bottom: 16px;
+}
+
+.filings-list {
+  max-height: 300px;
+  overflow-y: scroll;
   overscroll-behavior: contain;
-  border-left: 1px solid var(--line);
-  padding: 2px 2px 24px 14px;
 }
 
 .news-side-head {
@@ -472,10 +472,10 @@ ol.news-fns li {
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
-/* the filings rail sits under the headlines in the same scroll region;
-   its head gets a little breathing room from the rail above */
+/* Separate the filings heading from the headlines above it. */
 .news-side .filings-head {
   margin-top: 14px;
+  cursor: pointer;
 }
 
 .news-side .filing-row {
@@ -1488,7 +1488,7 @@ ol.news-fns li {
   flex-direction: column;
 }
 
-.info {
+.pane-content {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -1580,9 +1580,6 @@ ol.news-fns li {
   .news-main {
     gap: 10px;
   }
-  .news-side {
-    width: 240px;
-  }
 }
 
 @media (max-width: 860px) {
@@ -1611,14 +1608,6 @@ ol.news-fns li {
   }
   .news-left {
     min-height: 52vh;
-  }
-  .news-side {
-    width: auto;
-    flex: 0 0 auto;
-    max-height: 30vh;
-    border-left: none;
-    border-top: 1px solid var(--line);
-    padding: 10px 2px 8px;
   }
   .card {
     padding: 12px 12px;

@@ -146,7 +146,6 @@ pub fn load_headlines(sym: &str) {
         set_side(&box_, &out);
         mark_active();
         maybe_autoopen();
-        maybe_filings_on_selection();
         fetch_ask_counts();
     });
 }
@@ -1503,6 +1502,7 @@ pub fn bind_filings() {
             return JsValue::UNDEFINED;
         }
         let _ = js::call(&ev, "preventDefault", &[]);
+        mjs::router_set("/news");
         open_filing(&url);
         JsValue::UNDEFINED
     });
@@ -1660,14 +1660,6 @@ fn maybe_filings() {
         return;
     }
     load_filings(&sym);
-}
-
-/// Selection changed: re-fill the rail only while the newsroom is visible
-/// (the visibility hook covers the rest).
-fn maybe_filings_on_selection() {
-    if mjs::router_uri() == "/news" {
-        maybe_filings();
-    }
 }
 
 #[cfg(test)]

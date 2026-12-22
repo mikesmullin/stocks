@@ -557,6 +557,7 @@ pub(crate) fn follow(sym: &str) {
     crate::chart::load(sym);
     crate::info::load(sym);
     crate::newsroom::load_headlines(sym);
+    crate::newsroom::load_filings(sym);
     persist(sym);
 }
 
