@@ -20,6 +20,7 @@ use crate::sse;
 const LS_KEY: &str = "stock.watchlist";
 /// Persisted column sort (col + dir) — see load_sort/save_sort.
 const SORT_KEY: &str = "stock.sort";
+const FAVORITES_KEY: &str = "stock.favorites";
 /// First-run seed, per the spec: one practice ticker.
 const SEED: &[&str] = &["SPCX"];
 
@@ -45,6 +46,8 @@ pub fn register() {
     d.str("edit_draft", "");
     // the ticker the candlestick chart is showing
     d.str("selected", &first);
+    // A comma-separated set of symbols, local to this browser.
+    d.str("favorites", &ls_get_key(FAVORITES_KEY).unwrap_or_default());
     // the article the newsroom is reading (set on a headline click);
     // which panel shows is the route's business (/ and /news)
     d.str("newsUrl", "");
@@ -173,6 +176,23 @@ pub fn selected() -> String {
         return String::new();
     }
     js::get_str(&this, "selected")
+}
+
+/// Toggle a symbol's favorite state without changing the selected chart.
+pub fn toggle_favorite(sym: &str) {
+    if sym.is_empty() { return; }
+    let this = mjs::store_ref("watchlist");
+    if js::is_missing(&this) { return; }
+    let current = js::get_str(&this, "favorites");
+    let mut favorites: Vec<&str> = current.split(',').filter(|s| !s.is_empty()).collect();
+    if favorites.contains(&sym) {
+        favorites.retain(|s| *s != sym);
+    } else {
+        favorites.push(sym);
+    }
+    let text = favorites.join(",");
+    js::set_str(&this, "favorites", &text);
+    ls_set_key(FAVORITES_KEY, &text);
 }
 
 /// Point the watchlist (and the chart) at `sym`.

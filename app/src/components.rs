@@ -36,6 +36,15 @@ fn quote_row() {
                 .bind("data-sel", "isSel() ? '1' : '0'")
                 .on("click", "pick()")
                 .kids(vec![
+                    m("button")
+                        .class("q-favorite")
+                        .attr("type", "button")
+                        .attr("draggable", "false")
+                        .attr("title", "toggle favorite")
+                        .attr("aria-label", "toggle favorite")
+                        .bind("aria-pressed", "isFavorite() ? 'true' : 'false'")
+                        .on("click.stop", "toggleFavorite()")
+                        .kids(vec![m("i").bind("class", "isFavorite() ? 'ph ph-fill ph-star' : 'ph ph-star'")]),
                     m("span").class("q-id").kids(vec![
                         // images are natively draggable — keep the logo
                         // from hijacking the row's drag
@@ -74,6 +83,15 @@ fn quote_row() {
             let sym = js::get_str(&this, "sym");
             let st = mjs::store_ref("watchlist");
             JsValue::from_bool(!sym.is_empty() && js::get_str(&st, "selected") == sym)
+        })
+        .method("isFavorite", |this, _args| {
+            let sym = js::get_str(&this, "sym");
+            let favorites = js::get_str(&mjs::store_ref("watchlist"), "favorites");
+            JsValue::from_bool(!sym.is_empty() && favorites.split(',').any(|s| s == sym))
+        })
+        .method("toggleFavorite", |this, _args| {
+            store::toggle_favorite(&js::get_str(&this, "sym"));
+            JsValue::UNDEFINED
         })
         .method("pick", |this, _args| {
             let sym = js::get_str(&this, "sym");
@@ -141,6 +159,11 @@ fn dnd_event(ev: &JsValue, ty: &str) {
     };
     match ty {
         "dragstart" => {
+            let source = js::get(ev, "target");
+            if !js::is_missing(&js::call(&source, "closest", &[JsValue::from_str(".q-favorite")])) {
+                let _ = js::call(ev, "preventDefault", &[]);
+                return;
+            }
             if !in_feed {
                 return;
             }

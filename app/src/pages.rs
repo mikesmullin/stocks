@@ -312,6 +312,7 @@ fn side() -> Node {
                 // so it shares the rows' content box (and the scrollbar gutter)
                 m("div").class("qrows").attr("data-feed", "").kids(vec![
                     m("div").class("qhead").kids(vec![
+                        m("span").attr("aria-hidden", "true"),
                         head_cell("symbol", "sym", ""),
                         head_cell("last", "price", "r"),
                         head_cell("chg", "chg", "r"),
