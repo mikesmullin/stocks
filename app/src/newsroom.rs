@@ -22,6 +22,8 @@ thread_local! {
     static WANTED: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
     /// The symbol the sidebar was last filled for; same drop-on-stale rule.
     static WANTED_SYM: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+    /// Reject older headline responses, including requests for the same symbol.
+    static HEADLINE_REQUEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// url → byline ("Benzinga · 10h"), captured when the rail renders so
     /// the article head can carry it under the headline.
     static BYLINES: std::cell::RefCell<std::collections::HashMap<String, String>> =
@@ -88,6 +90,15 @@ pub fn bind_headlines() {
 
 /// Fill the news card's headline sidebar for `sym`.
 pub fn load_headlines(sym: &str) {
+    request_headlines(sym, false);
+}
+
+pub fn refresh_headlines() {
+    request_headlines(&crate::store::selected(), true);
+}
+
+fn request_headlines(sym: &str, refresh: bool) {
+    let request = HEADLINE_REQUEST.with(|n| { let next = n.get().wrapping_add(1); n.set(next); next });
     let Some(box_) = js::query("[data-news-side]") else {
         return;
     };
@@ -99,8 +110,9 @@ pub fn load_headlines(sym: &str) {
     WANTED_SYM.with(|w| *w.borrow_mut() = sym.to_string());
     set_side(&box_, "<p class=\"muted news-empty\">loading headlines…</p>");
     let owned = sym.to_string();
-    rustex1_kit::api::get(&format!("/api/news?symbol={sym}"), None, move |v| {
-        if WANTED_SYM.with(|w| *w.borrow() != owned) {
+    let path = format!("/api/news?symbol={sym}{}", if refresh { "&refresh=1" } else { "" });
+    rustex1_kit::api::get(&path, None, move |v| {
+        if HEADLINE_REQUEST.with(|n| n.get() != request) || WANTED_SYM.with(|w| *w.borrow() != owned) {
             return;
         }
         let hv = js::get(&v, "headlines");

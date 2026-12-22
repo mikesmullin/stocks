@@ -3,10 +3,8 @@
 //! — anonymous, no cookie or api key. The feed always returns its newest 25
 //! items and honours no paging parameters, so we slice client-side.
 //!
-//! Cached in SQLite (`news` table) with a **1-minute TTL**: headlines move,
-//! but a watchlist glance does not need more than a minute of staleness, and
-//! the cache keeps the remote load at one request per symbol per minute at
-//! most.
+//! Cached in SQLite (`news` table) for 15 minutes, with an explicit refresh
+//! available when a newer feed is needed. A successful refresh replaces the cache.
 
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -17,8 +15,8 @@ use serde_json::{json, Value};
 use crate::logos;
 use crate::net;
 
-/// Headlines are fresh enough for a minute.
-pub(crate) const TTL_MS: u128 = 60_000;
+/// Cache headlines for 15 minutes.
+pub(crate) const TTL_MS: u128 = 15 * 60_000;
 const NEWS: &str = "https://news-mediator.tradingview.com/public/view/v1/symbol";
 /// The feed caps at 25; a watchlist glance wants a handful.
 const LIMIT: usize = 8;
@@ -87,9 +85,11 @@ fn now_ms() -> u128 {
     UNIX_EPOCH.elapsed().unwrap_or_default().as_millis()
 }
 
-pub fn handle(cache: &Cache, sym: &str) -> Value {
-    if let Some(v) = cache.cached(sym, TTL_MS) {
-        return v;
+pub fn handle(cache: &Cache, sym: &str, refresh: bool) -> Value {
+    if !refresh {
+        if let Some(v) = cache.cached(sym, TTL_MS) {
+            return v;
+        }
     }
     match fetch(sym) {
         Ok(v) => {

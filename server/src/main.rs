@@ -152,7 +152,7 @@ fn main() {
         metadata::handle(&mc, &sym)
     });
 
-    // latest headlines per symbol (tradingview news feed, 1-min cache)
+    // latest headlines per symbol (tradingview news feed, 15-min cache)
     let news_cache = Arc::new(news::Cache::new());
     let nc = Arc::clone(&news_cache);
     server = server.api("/api/news", move |_state, req| {
@@ -163,7 +163,7 @@ fn main() {
         if sym.is_empty() {
             return serde_json::json!({ "ok": false, "error": "no symbol" });
         }
-        news::handle(&nc, &sym)
+        news::handle(&nc, &sym, req.param("refresh").as_deref() == Some("1"))
     });
 
     // EDGAR filing list per symbol (data.sec.gov submissions index, day cache)

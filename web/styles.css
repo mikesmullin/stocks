@@ -462,6 +462,24 @@ ol.news-fns li {
   color: var(--muted);
 }
 
+.headlines-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.headlines-refresh {
+  border: 0;
+  padding: 3px 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.headlines-refresh:hover {
+  color: var(--accent-2);
+}
+
 /* the headline the open article belongs to; rows inset from the rail edge */
 .news-side .news-row {
   padding-left: 10px;

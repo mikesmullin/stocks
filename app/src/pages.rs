@@ -114,6 +114,10 @@ fn route_methods(d: &mut Def) {
     d.method("isActive", |_this, args| {
         JsValue::from_bool(mjs::router_uri() == js::arg_str(&args, 0))
     });
+    d.method("refreshHeadlines", |_this, _args| {
+        crate::newsroom::refresh_headlines();
+        JsValue::UNDEFINED
+    });
     // candlestick period choice: persist + repaint the tag/buttons + reload
     d.method("setPeriod", |_this, args| {
         let key = js::arg_str(&args, 0);
@@ -342,7 +346,15 @@ fn side() -> Node {
             m("div").class("pane-bottom").kids(vec![
                 m("div").class("pane-content").kids(vec![
                     m("div").class("news-side").kids(vec![
-                        m("div").class("news-side-head").child(lit("headlines")),
+                        m("div").class("news-side-head headlines-head").kids(vec![
+                            m("span").child(lit("headlines")),
+                            m("button").class("headlines-refresh")
+                                .attr("type", "button")
+                                .attr("title", "refresh headlines")
+                                .attr("aria-label", "refresh headlines")
+                                .on("click", "refreshHeadlines()")
+                                .kids(vec![Node::icon("arrows-clockwise")]),
+                        ]),
                         m("div").attr("data-news-side", "").child(lit("")),
                         m("details").class("filings").kids(vec![
                             m("summary").class("news-side-head filings-head").child(lit("filings")),
