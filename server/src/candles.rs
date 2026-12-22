@@ -48,6 +48,7 @@ pub(crate) const DB_PATH: &str = "tmp/stock.db";
 /// historical 70 daily bars.
 fn period_params(range: &str, interval: &str) -> (&'static str, usize) {
     match (range, interval) {
+        ("ma", "1d") => ("1D", 6000),
         ("1d", "1m") => ("1", 390),
         ("5d", "5m") => ("5", 390),
         ("1mo", "30m") => ("30", 280),
@@ -310,8 +311,9 @@ fn merge_bars(base: &[Candle], delta: &[Candle]) -> Vec<Candle> {
         map.insert(day, bar);
     }
     let mut out: Vec<Candle> = map.into_values().collect();
-    if out.len() > 400 {
-        out.drain(..out.len() - 400);
+    let limit = base.len().max(400);
+    if out.len() > limit {
+        out.drain(..out.len() - limit);
     }
     out
 }

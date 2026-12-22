@@ -997,7 +997,8 @@ ol.news-fns li {
   font-size: 10px;
 }
 
-.cc .cc-ohlc {
+.cc .cc-ohlc,
+.cc .cc-ma-readout {
   fill: var(--muted);
   font-family: var(--mono);
   font-size: 10px;

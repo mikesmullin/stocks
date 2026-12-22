@@ -189,6 +189,52 @@ impl View {
 
 thread_local! {
     static VIEW: std::cell::RefCell<Option<View>> = std::cell::RefCell::new(None);
+    static MA: std::cell::RefCell<(String, Vec<(i64, Option<f64>, Option<f64>)>)> = std::cell::RefCell::new((String::new(), Vec::new()));
+}
+
+/// Rolling averages of daily closes, available only after a full window.
+fn daily_averages(closes: &[(i64, f64)]) -> Vec<(i64, Option<f64>, Option<f64>)> {
+    let mut sum50 = 0.0;
+    let mut sum200 = 0.0;
+    closes.iter().enumerate().map(|(i, &(t, close))| {
+        sum50 += close;
+        sum200 += close;
+        if i >= 50 { sum50 -= closes[i - 50].1; }
+        if i >= 200 { sum200 -= closes[i - 200].1; }
+        (t.div_euclid(86_400), (i >= 49).then_some(sum50 / 50.0), (i >= 199).then_some(sum200 / 200.0))
+    }).collect()
+}
+
+/// Interpolate between daily values so intraday charts don't draw steps.
+fn average_at(averages: &[(i64, Option<f64>, Option<f64>)], t: i64) -> (Option<f64>, Option<f64>) {
+    let day = t as f64 / 86_400.0;
+    let pos = averages.partition_point(|a| a.0 as f64 <= day);
+    if pos == 0 { return (None, None); }
+    let previous = averages[pos - 1];
+    let Some(next) = averages.get(pos) else { return (previous.1, previous.2); };
+    let fraction = ((day - previous.0 as f64) / (next.0 - previous.0) as f64).clamp(0.0, 1.0);
+    let interpolate = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => Some(a + (b - a) * fraction),
+        (a, _) => a,
+    };
+    (interpolate(previous.1, next.1), interpolate(previous.2, next.2))
+}
+
+#[cfg(test)]
+mod moving_average_tests {
+    use super::daily_averages;
+
+    #[test]
+    fn requires_full_window_and_rolls_forward() {
+        let closes: Vec<_> = (1..=201).map(|i| (i as i64 * 86_400, i as f64)).collect();
+        let averages = daily_averages(&closes);
+        assert_eq!(averages[48].1, None);
+        assert_eq!(averages[49].1, Some(25.5));
+        assert_eq!(averages[198].2, None);
+        assert_eq!(averages[199].2, Some(100.5));
+        assert_eq!(averages[200].1, Some(176.5));
+        assert_eq!(averages[200].2, Some(101.5));
+    }
 }
 
 /// The view in force; a full view of `cs` when none is set yet.
@@ -273,7 +319,17 @@ fn apply_auto_price(cs: &[Candle], mut v: View) -> View {
     if PRICE_AUTO.with(|a| a.get()) {
         let (i0, i1) = visible_range(cs, &v);
         if i1 > i0 {
-            let (lo, hi) = range(&cs[i0..i1]);
+            let (mut lo, mut hi) = range(&cs[i0..i1]);
+            MA.with(|m| {
+                let averages = m.borrow();
+                for c in &cs[i0..i1] {
+                    let (a, b) = average_at(&averages.1, c.t);
+                    for value in [a, b].into_iter().flatten() {
+                        lo = lo.min(value);
+                        hi = hi.max(value);
+                    }
+                }
+            });
             v.plo = lo;
             v.phi = hi;
         }
@@ -292,6 +348,7 @@ struct Cross {
     xbg: JsValue,
     xlab: JsValue,
     ohlc: JsValue,
+    ma: JsValue,
     profile: JsValue,
 }
 
@@ -385,6 +442,27 @@ pub fn load(sym: &str) {
         return;
     }
     WANTED.with(|w| *w.borrow_mut() = sym.to_string());
+    MA.with(|m| *m.borrow_mut() = (sym.to_string(), Vec::new()));
+    let ma_sym = sym.to_string();
+    let ma_path = format!("/api/candles?symbol={sym}&range=ma&interval=1d");
+    rustex1_kit::api::get(&ma_path, None, move |v| {
+        if WANTED.with(|w| *w.borrow() != ma_sym) || js::flag(&v, "demo", false) { return; }
+        let candles = js::get(&v, "candles");
+        let Some(list) = candles.dyn_ref::<js_sys::Array>() else { return; };
+        let closes: Vec<_> = (0..list.length()).map(|i| {
+            let c = list.get(i);
+            (js::get_num(&c, "t") as i64, js::get_num(&c, "c"))
+        }).collect();
+        MA.with(|m| *m.borrow_mut() = (ma_sym.clone(), daily_averages(&closes)));
+        if PLOT.with(|p| p.borrow().as_ref().is_some_and(|p| p.sym == ma_sym)) {
+            PLOT.with(|p| {
+                if let Some(plot) = p.borrow().as_ref() {
+                    set_view(apply_auto_price(&plot.cs, current_view(&plot.cs)));
+                }
+            });
+            repaint();
+        }
+    });
     TICKED.with(|t| t.set(f64::NAN));
     set_title(&name_of(sym).unwrap_or_else(|| sym.to_string()));
     crate::logo::ensure_title(sym);
@@ -424,7 +502,8 @@ pub fn load(sym: &str) {
         }
         let demo = js::flag(&v, "demo", false);
         load_lines(sym);
-        let view = restore_view(&cs, sym);
+        let view = apply_auto_price(&cs, restore_view(&cs, sym));
+        set_view(view);
         let svg = build_svg(&cs, view);
         let html = if demo {
             format!("<p class=\"feederr warn\">{err}</p>{svg}")
@@ -2323,6 +2402,23 @@ fn build_svg(cs: &[Candle], view: View) -> String {
     vrvp::draw(&mut s, &cs[i0..i1], view, ph_price);
     s.push_str("</g>");
 
+    // Daily moving averages are mapped onto the current candle timestamps.
+    MA.with(|m| {
+        let averages = m.borrow();
+        for (column, color, label) in [(1, "#26a69a", "50 day MA"), (2, "#f2c94c", "200 day MA")] {
+            let mut points = Vec::new();
+            for i in i0.saturating_sub(1)..(i1 + 1).min(n) {
+                let (ma50, ma200) = average_at(&averages.1, cs[i].t);
+                if let Some(value) = if column == 1 { ma50 } else { ma200 } {
+                    points.push(format!("{:.1},{:.1}", x_of(i as f64), y(value)));
+                }
+            }
+            if !points.is_empty() {
+                s.push_str(&format!("<polyline clip-path=\"url(#cc-plot)\" aria-label=\"{label}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.5\" points=\"{}\"/>", points.join(" ")));
+            }
+        }
+    });
+
     // candles: wick line + body rect, green up / red down. The last
     // candle carries a -last marker so tick_last finds it even when the
     // view has moved off it.
@@ -2515,6 +2611,7 @@ fn build_svg(cs: &[Candle], view: View) -> String {
 
     s.push_str(&format!(
         "<text class=\"cc-ohlc\" x=\"{:.1}\" y=\"{:.1}\"></text>\
+         <text class=\"cc-ma-readout\" x=\"{ma_x:.1}\" y=\"{ma_y:.1}\"></text>\
          <g class=\"cc-cross\" style=\"display:none\">\
          <text class=\"cc-vrvp-hover\" x=\"{profile_x}\" y=\"{profile_y}\" text-anchor=\"end\"/>\
          <line class=\"cc-cross-h\"/>\
@@ -2532,6 +2629,8 @@ fn build_svg(cs: &[Candle], view: View) -> String {
         H - 13.0,
         profile_x = W - MR - 125.0,
         profile_y = MT + 2.0,
+        ma_x = ML + 4.0,
+        ma_y = MT + 16.0,
     ));
 
     // the range tooltip — topmost layer
@@ -2593,6 +2692,18 @@ fn ohlc_text(cs: &[Candle], i: usize) -> String {
     )
 }
 
+fn update_ma_readout(cross: &Cross, candle: &Candle) {
+    let (ma50, ma200) = MA.with(|m| {
+        let averages = m.borrow();
+        average_at(&averages.1, candle.t)
+    });
+    let label = |value: Option<f64>| value.map(fmt::price).unwrap_or_else(|| "—".to_string());
+    js::set(&cross.ma, "innerHTML", &JsValue::from_str(&format!(
+        "<tspan fill=\"#26a69a\">MA 50 {}</tspan>  <tspan fill=\"#f2c94c\">MA 200 {}</tspan>",
+        label(ma50), label(ma200)
+    )));
+}
+
 /// Wire the crosshair on the svg this chart just wrote: cache the node
 /// handles, show the last candle's OHLC, and listen on the svg itself —
 /// the handlers die with the element, so a symbol swap re-arms cleanly.
@@ -2610,6 +2721,7 @@ fn bind_crosshair() {
         xbg: pick(".cc-xbg"),
         xlab: pick(".cc-xlab"),
         ohlc: pick(".cc-ohlc"),
+        ma: pick(".cc-ma-readout"),
         profile: pick(".cc-vrvp-hover"),
     };
     if let Some(plot) = PLOT.with(|p| p.borrow().clone()) {
@@ -2619,6 +2731,7 @@ fn bind_crosshair() {
                 "innerHTML",
                 &JsValue::from_str(&ohlc_text(&plot.cs, plot.cs.len() - 1)),
             );
+            update_ma_readout(&cross, &plot.cs[plot.cs.len() - 1]);
         }
     }
     CROSS.with(|c| *c.borrow_mut() = Some(cross));
@@ -2833,6 +2946,7 @@ fn on_move_client(cx: f64, cy: f64, shift: bool) {
         "innerHTML",
         &JsValue::from_str(&ohlc_text(&plot.cs, i)),
     );
+    update_ma_readout(&cross, &plot.cs[i]);
 }
 
 /// Pointer out: hide the crosshair, put the last candle back in the readout.
@@ -2848,6 +2962,7 @@ fn on_leave() {
                 "innerHTML",
                 &JsValue::from_str(&ohlc_text(&plot.cs, plot.cs.len() - 1)),
             );
+            update_ma_readout(&cross, &plot.cs[plot.cs.len() - 1]);
         }
     }
 }
