@@ -18,7 +18,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::cmp::Ordering;
 
 use wasm_bindgen::prelude::*;
 
@@ -412,18 +411,22 @@ pub fn apply_sort() {
         order.push((sym, row, key));
     }
     // the order the rows should sit in: sorted, or — unsorted — the
-    // store's ticker order. The current order is captured first:
-    // sorting `order` in place would make the skip comparison below
-    // trivially true.
+    // store's ticker order. Only rows that exist are ranked: the store can
+    // briefly hold a ticker whose row isn't rendered yet (or a row can
+    // outlive its ticker), and since `watch_rows` re-enters here after every
+    // move, a target the DOM cannot reach would loop forever. A stable sort
+    // of the rows themselves settles after one pass. The current order is
+    // captured first, for the skip comparison below.
     let current: Vec<String> = order.iter().map(|(s, _, _)| s.clone()).collect();
-    let target: Vec<String> = if col.is_empty() {
-        store::symbols()
+    if col.is_empty() {
+        let syms = store::symbols();
+        order.sort_by_key(|(s, _, _)| syms.iter().position(|t| t == s).unwrap_or(usize::MAX));
     } else {
         order.sort_by(|a, b| {
             let c = if col == "sym" {
                 a.0.cmp(&b.0)
             } else {
-                a.2.partial_cmp(&b.2).unwrap_or(Ordering::Equal)
+                a.2.total_cmp(&b.2)
             };
             if desc {
                 c.reverse()
@@ -431,25 +434,18 @@ pub fn apply_sort() {
                 c
             }
         });
-        order.iter().map(|(s, _, _)| s.clone()).collect()
-    };
+    }
     // skip the moves when the rows already sit in target order
-    if current
-        .iter()
-        .map(|s| s.as_str())
-        .eq(target.iter().map(|s| s.as_str()))
-    {
+    if current.iter().eq(order.iter().map(|(s, _, _)| s)) {
         return;
     }
     let Some(parent) = js::query("[data-feed]") else {
         return;
     };
-    for sym in &target {
+    for (_, row, _) in &order {
         // appendChild moves the node — rows keep their handles, flashes
         // and m-js identity, only their place in the box changes
-        if let Some((_, row, _)) = order.iter().find(|(s, _, _)| s == sym) {
-            let _ = js::call(&parent, "appendChild", &[row.clone()]);
-        }
+        let _ = js::call(&parent, "appendChild", &[row.clone()]);
     }
 }
 
